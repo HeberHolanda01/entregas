@@ -123,7 +123,9 @@ const CHAVES = {
   pedidos: 'entregas.pedidos',
   rota: 'entregas.rota',
   config: 'entregas.config',
-  historico: 'entregas.historico'
+  historico: 'entregas.historico',
+  clientes: 'entregas.clientes',
+  proximoCodigo: 'entregas.proximoCodigo'
 };
 
 function ler(chave, padrao) {
@@ -179,19 +181,96 @@ function normalizarPedido(p) {
   return recalcularTotais(p);
 }
 
+// Um dia do histórico não precisa do desenho da rota no mapa (é o que mais ocupa espaço).
+function normalizarDia(h) {
+  h.pedidos = (h.pedidos || []).map(normalizarPedido);
+  if (h.rota) delete h.rota.caminho;
+  return h;
+}
+
 const estado = {
   pedidos: ler(CHAVES.pedidos, []).map(normalizarPedido),
   rota: ler(CHAVES.rota, null),
   config: Object.assign({ base: '', baseLat: null, baseLng: null }, ler(CHAVES.config, {})),
-  historico: ler(CHAVES.historico, []).map((h) => Object.assign(h, { pedidos: (h.pedidos || []).map(normalizarPedido) })),
+  historico: ler(CHAVES.historico, []).map(normalizarDia), // versões antigas; o histórico novo fica no IndexedDB
   editandoId: null,
-  enderecoEscolhido: null // {lat, lng} do endereço que está no formulário
+  enderecoEscolhido: null, // {lat, lng} do endereço que está no formulário
+  clientes: ler(CHAVES.clientes, []),
+  proximoCodigo: ler(CHAVES.proximoCodigo, 1),
+  clienteVinculado: null // código do cliente escolhido no formulário de pedido
 };
 
 function salvarPedidos() { gravar(CHAVES.pedidos, estado.pedidos); }
 function salvarRota() { gravar(CHAVES.rota, estado.rota); }
 function salvarConfig() { gravar(CHAVES.config, estado.config); }
-function salvarHistorico() { gravar(CHAVES.historico, estado.historico); }
+function salvarClientes() {
+  gravar(CHAVES.clientes, estado.clientes);
+  gravar(CHAVES.proximoCodigo, estado.proximoCodigo);
+}
+// Segurança: o próximo código é sempre maior que qualquer código já usado.
+estado.proximoCodigo = Math.max(estado.proximoCodigo, ...estado.clientes.map((c) => c.codigo + 1), 1);
+
+const codigoTexto = (n) => String(n).padStart(3, '0'); // 4 -> "004"
+const clientePorCodigo = (n) => estado.clientes.find((c) => c.codigo === Number(n));
+const semAcento = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+// Nome com o código na frente, para relatórios: "004 - Maria Souza"
+const nomeComCodigo = (p) => (p.codigoCliente != null ? codigoTexto(p.codigoCliente) + ' - ' : '') + p.cliente;
+/*
+  O histórico de dias finalizados cresce todo dia, então fica no IndexedDB,
+  um armazenamento do navegador com muito mais espaço que o localStorage.
+  (Pedidos do dia, rota e ajustes são pequenos e continuam no localStorage.)
+*/
+let usarLocalStorageNoHistorico = false; // plano B, se o IndexedDB não existir
+let promessaBanco = null;
+function abrirBanco() {
+  if (!promessaBanco) {
+    promessaBanco = new Promise((resolve, reject) => {
+      const pedido = indexedDB.open('entregas-do-dia', 1);
+      pedido.onupgradeneeded = () => pedido.result.createObjectStore('dados');
+      pedido.onsuccess = () => resolve(pedido.result);
+      pedido.onerror = () => reject(pedido.error);
+    });
+  }
+  return promessaBanco;
+}
+async function lerBanco(chave) {
+  const db = await abrirBanco();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction('dados').objectStore('dados').get(chave);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function gravarBanco(chave, valor) {
+  const db = await abrirBanco();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('dados', 'readwrite');
+    tx.objectStore('dados').put(valor, chave);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function salvarHistorico() {
+  if (usarLocalStorageNoHistorico) { gravar(CHAVES.historico, estado.historico); return Promise.resolve(); }
+  return gravarBanco('historico', estado.historico)
+    .catch(() => avisar('Não consegui salvar o histórico no aparelho. Exporte um backup em Ajustes.', 'erro'));
+}
+
+// Carrega o histórico do IndexedDB (e traz para lá o que estava no localStorage em versões antigas).
+async function carregarHistorico() {
+  try {
+    const salvo = await lerBanco('historico');
+    if (Array.isArray(salvo)) {
+      estado.historico = salvo.map(normalizarDia);
+    } else if (estado.historico.length) {
+      await gravarBanco('historico', estado.historico);
+    }
+    localStorage.removeItem(CHAVES.historico);
+  } catch (e) {
+    usarLocalStorageNoHistorico = true;
+  }
+}
 
 const pedidoPorId = (id) => estado.pedidos.find((p) => p.id === id);
 const pendentes = () => estado.pedidos.filter((p) => p.status === 'pendente');
@@ -623,14 +702,19 @@ form.addEventListener('submit', async (e) => {
   }
 
   const local = estado.enderecoEscolhido;
+  const nome = campos.cliente.value.trim();
+  const endereco = campos.endereco.value.trim();
+  const vinculo = codigoParaPedido(nome, endereco, local);
   const dados = recalcularTotais({
-    cliente: campos.cliente.value.trim(),
-    endereco: campos.endereco.value.trim(),
+    cliente: nome,
+    endereco,
+    codigoCliente: vinculo.codigo,
     itens,
     obs: campos.obs.value.trim(),
     lat: local.lat,
     lng: local.lng
   });
+  const sobreCliente = vinculo.novo ? ` Cliente salvo na agenda com o código ${codigoTexto(vinculo.codigo)}.` : '';
 
   if (estado.editandoId) {
     const p = pedidoPorId(estado.editandoId);
@@ -642,7 +726,7 @@ form.addEventListener('submit', async (e) => {
         salvarRota();
       }
     }
-    avisar('Pedido atualizado.', 'ok');
+    avisar('Pedido atualizado.' + sobreCliente, 'ok');
   } else {
     estado.pedidos.push(Object.assign({
       id: novoId(),
@@ -650,11 +734,12 @@ form.addEventListener('submit', async (e) => {
       criadoEm: new Date().toISOString(),
       entregueEm: null
     }, dados));
-    avisar('Pedido adicionado.', 'ok');
+    avisar('Pedido adicionado.' + sobreCliente, 'ok');
   }
   salvarPedidos();
   limparFormulario();
   renderizarTudo();
+  if (vinculo.novo) renderizarClientes();
 });
 
 function limparFormulario() {
@@ -664,6 +749,10 @@ function limparFormulario() {
   estado.editandoId = null;
   estado.enderecoEscolhido = null;
   seletorPedido.limpar();
+  estado.clienteVinculado = null;
+  buscaCliente.value = '';
+  sugestoes.innerHTML = '';
+  atualizarVinculo();
   $('#titulo-form').textContent = 'Novo pedido';
   $('#btn-salvar').textContent = 'Adicionar pedido';
   $('#btn-cancelar').hidden = true;
@@ -687,9 +776,282 @@ function editarPedido(id) {
   $('#btn-cancelar').hidden = false;
   mostrarAba('pedidos');
   if (p.lat != null) seletorPedido.mostrar({ lat: p.lat, lng: p.lng }, 'Local salvo deste pedido. Arraste o pino se precisar ajustar.');
+  estado.clienteVinculado = p.codigoCliente != null ? p.codigoCliente : null;
+  atualizarVinculo();
   form.scrollIntoView({ behavior: 'smooth', block: 'start' });
   campos.cliente.focus({ preventScroll: true });
 }
+
+// ================= 4b. AGENDA DE CLIENTES =================
+/*
+  Cada cliente recebe um código de 3 dígitos (001, 002, ...) na ordem de cadastro.
+  O contador "proximoCodigo" só cresce: um código de cliente excluído nunca é
+  reaproveitado, para relatórios antigos nunca apontarem para a pessoa errada.
+
+  Formato: { codigo, nome, endereco, lat, lng, telefone, referencia, criadoEm }
+*/
+
+function criarCliente(dados) {
+  const c = Object.assign({ telefone: '', referencia: '', lat: null, lng: null }, dados, {
+    codigo: estado.proximoCodigo,
+    criadoEm: new Date().toISOString()
+  });
+  estado.proximoCodigo += 1;
+  estado.clientes.push(c);
+  salvarClientes();
+  return c;
+}
+
+// Busca por código (só números) ou por nome/endereço (sem ligar para acentos).
+function procurarClientes(texto, limite = Infinity) {
+  const q = String(texto || '').trim();
+  let achados;
+  if (!q) achados = [...estado.clientes];
+  else if (/^\d+$/.test(q)) {
+    const exato = estado.clientes.filter((c) => c.codigo === Number(q));
+    achados = exato.length ? exato : estado.clientes.filter((c) => codigoTexto(c.codigo).startsWith(q));
+  } else {
+    const s = semAcento(q);
+    achados = estado.clientes.filter((c) => semAcento(c.nome).includes(s) || semAcento(c.endereco).includes(s));
+  }
+  return achados.sort((a, b) => a.codigo - b.codigo).slice(0, limite);
+}
+
+// Último pedido do cliente (dos pedidos em aberto ou do histórico).
+function ultimoPedidoDe(codigo) {
+  const todos = [...estado.pedidos, ...estado.historico.flatMap((h) => h.pedidos)]
+    .filter((p) => p.codigoCliente === codigo);
+  return todos.sort((a, b) => String(b.criadoEm).localeCompare(String(a.criadoEm)))[0] || null;
+}
+
+// ---- No formulário de pedido: digitar o código (ou nome) preenche tudo ----
+const buscaCliente = $('#f-busca-cliente');
+const sugestoes = $('#f-sugestoes');
+let sugestoesAtuais = [];
+
+function mostrarSugestoes() {
+  const q = buscaCliente.value.trim();
+  sugestoesAtuais = q ? procurarClientes(q, 6) : [];
+  if (q && !sugestoesAtuais.length) {
+    sugestoes.innerHTML = `<li class="sub">${/^\d+$/.test(q) ? `Nenhum cliente com o código ${esc(q)}.` : 'Nenhum cliente encontrado.'}</li>`;
+    return;
+  }
+  sugestoes.innerHTML = sugestoesAtuais.map((c, i) => `
+    <li><button type="button" data-i="${i}"><span class="codigo">${codigoTexto(c.codigo)}</span>${esc(c.nome)}
+      <small>${esc(c.endereco)}</small></button></li>`).join('');
+}
+buscaCliente.addEventListener('input', mostrarSugestoes);
+buscaCliente.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  if (sugestoesAtuais.length === 1) vincularCliente(sugestoesAtuais[0]);
+});
+sugestoes.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-i]');
+  if (b) vincularCliente(sugestoesAtuais[Number(b.dataset.i)]);
+});
+
+function atualizarVinculo() {
+  const c = estado.clienteVinculado != null ? clientePorCodigo(estado.clienteVinculado) : null;
+  $('#f-vinculo').hidden = estado.clienteVinculado == null;
+  $('#f-vinculo-codigo').textContent = estado.clienteVinculado != null ? codigoTexto(estado.clienteVinculado) : '';
+  $('#f-vinculo-nome').textContent = c ? c.nome : '';
+  buscaCliente.hidden = estado.clienteVinculado != null;
+  $('#f-agenda-caixa').hidden = estado.clienteVinculado != null;
+}
+
+function vincularCliente(c) {
+  estado.clienteVinculado = c.codigo;
+  campos.cliente.value = c.nome;
+  campos.endereco.value = c.endereco;
+  if (c.lat != null) {
+    seletorPedido.mostrar({ lat: c.lat, lng: c.lng }, `Endereço salvo do cliente ${codigoTexto(c.codigo)}.`);
+  } else {
+    estado.enderecoEscolhido = null;
+    seletorPedido.limpar();
+  }
+  buscaCliente.value = '';
+  sugestoes.innerHTML = '';
+  sugestoesAtuais = [];
+  campos.cliente.removeAttribute('aria-invalid');
+  campos.endereco.removeAttribute('aria-invalid');
+  atualizarVinculo();
+  const primeiroProduto = caixaItens.querySelector('[data-campo="nome"]');
+  if (primeiroProduto && !primeiroProduto.value) primeiroProduto.focus();
+}
+
+$('#f-desvincular').addEventListener('click', () => {
+  estado.clienteVinculado = null;
+  atualizarVinculo();
+  buscaCliente.focus();
+});
+
+// Chamado ao salvar o pedido: devolve o código do cliente (criando um, se for o caso).
+function codigoParaPedido(nome, endereco, local) {
+  if (estado.clienteVinculado != null) {
+    const c = clientePorCodigo(estado.clienteVinculado);
+    if (c && c.lat == null && local) { c.lat = local.lat; c.lng = local.lng; salvarClientes(); }
+    return { codigo: estado.clienteVinculado, novo: false };
+  }
+  if (!$('#f-salvar-agenda').checked) return { codigo: null, novo: false };
+  // Mesmo nome e mesmo endereço de alguém já cadastrado? Usa o código dele (não duplica).
+  const igual = estado.clientes.find((c) => semAcento(c.nome) === semAcento(nome) && semAcento(c.endereco) === semAcento(endereco));
+  if (igual) return { codigo: igual.codigo, novo: false };
+  const c = criarCliente({ nome, endereco, lat: local ? local.lat : null, lng: local ? local.lng : null });
+  return { codigo: c.codigo, novo: true };
+}
+
+// ---- Aba Clientes ----
+const formCliente = $('#form-cliente');
+let editandoCliente = null; // código do cliente em edição
+let localCliente = null;    // {lat, lng} definido no mini-mapa
+const seletorCliente = criarSeletorEndereco('k-endereco', (pos) => { localCliente = pos; });
+
+function abrirFormCliente(c) {
+  editandoCliente = c ? c.codigo : null;
+  formCliente.reset();
+  seletorCliente.limpar();
+  localCliente = null;
+  $('#k-erro').textContent = '';
+  formCliente.querySelectorAll('[aria-invalid]').forEach((el) => el.removeAttribute('aria-invalid'));
+  $('#k-titulo').textContent = c ? 'Editar cliente' : 'Novo cliente';
+  $('#k-codigo').textContent = codigoTexto(c ? c.codigo : estado.proximoCodigo);
+  if (c) {
+    $('#k-nome').value = c.nome;
+    $('#k-endereco').value = c.endereco;
+    $('#k-telefone').value = c.telefone || '';
+    $('#k-referencia').value = c.referencia || '';
+    if (c.lat != null) seletorCliente.mostrar({ lat: c.lat, lng: c.lng }, 'Local salvo deste cliente. Arraste o pino se precisar ajustar.');
+  }
+  formCliente.hidden = false;
+  formCliente.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  $('#k-nome').focus({ preventScroll: true });
+}
+
+function fecharFormCliente() {
+  formCliente.hidden = true;
+  editandoCliente = null;
+}
+
+$('#btn-novo-cliente').addEventListener('click', () => abrirFormCliente(null));
+$('#k-cancelar').addEventListener('click', fecharFormCliente);
+
+formCliente.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const nome = $('#k-nome').value.trim();
+  const endereco = $('#k-endereco').value.trim();
+  const faltando = [];
+  formCliente.querySelectorAll('[aria-invalid]').forEach((el) => el.removeAttribute('aria-invalid'));
+  if (!nome) { faltando.push('o nome'); $('#k-nome').setAttribute('aria-invalid', 'true'); }
+  if (endereco.length < 5) { faltando.push('o endereço'); $('#k-endereco').setAttribute('aria-invalid', 'true'); }
+  if (faltando.length) { $('#k-erro').textContent = 'Preencha ' + faltando.join(' e ') + '.'; return; }
+
+  if (!localCliente) {
+    const botao = $('#k-salvar');
+    botao.disabled = true;
+    botao.textContent = 'Localizando endereço…';
+    try { await seletorCliente.buscarPrimeiro(); } catch (err) { /* tratado abaixo */ }
+    botao.disabled = false;
+    botao.textContent = 'Salvar cliente';
+    if (!localCliente) {
+      $('#k-erro').textContent = 'Não encontrei esse endereço no mapa. Toque em "Marcar o local no mapa" e indique o ponto.';
+      return;
+    }
+  }
+  $('#k-erro').textContent = '';
+  const dados = {
+    nome, endereco,
+    lat: localCliente.lat, lng: localCliente.lng,
+    telefone: $('#k-telefone').value.trim(),
+    referencia: $('#k-referencia').value.trim()
+  };
+  let codigo;
+  if (editandoCliente != null) {
+    Object.assign(clientePorCodigo(editandoCliente), dados);
+    codigo = editandoCliente;
+    salvarClientes();
+    avisar(`Cliente ${codigoTexto(codigo)} atualizado.`, 'ok');
+  } else {
+    codigo = criarCliente(dados).codigo;
+    avisar(`Cliente cadastrado com o código ${codigoTexto(codigo)}.`, 'ok');
+  }
+  fecharFormCliente();
+  $('#k-busca').value = '';
+  renderizarClientes();
+  renderizarPedidos();
+});
+
+function excluirCliente(codigo) {
+  const c = clientePorCodigo(codigo);
+  if (!c || !confirm(`Excluir o cliente ${codigoTexto(codigo)} · ${c.nome}?\n\nO código ${codigoTexto(codigo)} não será usado de novo. Pedidos antigos continuam com ele.`)) return;
+  estado.clientes = estado.clientes.filter((x) => x.codigo !== codigo);
+  if (estado.clienteVinculado === codigo) { estado.clienteVinculado = null; atualizarVinculo(); }
+  salvarClientes();
+  renderizarClientes();
+}
+
+function novoPedidoParaCliente(codigo) {
+  const c = clientePorCodigo(codigo);
+  if (!c) return;
+  limparFormulario();
+  mostrarAba('pedidos');
+  vincularCliente(c);
+  form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+$('#k-busca').addEventListener('input', renderizarClientes);
+
+function renderizarClientes() {
+  const q = $('#k-busca').value.trim();
+  const lista = $('#lista-clientes');
+  const achados = procurarClientes(q);
+  const total = estado.clientes.length;
+  $('#k-contagem').textContent = total ? (q ? `${achados.length} de ${total}` : `${total} ${total === 1 ? 'cliente' : 'clientes'}`) : '';
+  if (!total) {
+    lista.innerHTML = '<li class="vazio">Nenhum cliente ainda. Toque em <b>+ Novo cliente</b>, ou cadastre um pedido: o cliente entra na agenda e ganha um código.</li>';
+    return;
+  }
+  if (!achados.length) {
+    lista.innerHTML = `<li class="vazio">${/^\d+$/.test(q) ? `Nenhum cliente com o código <b>${esc(q)}</b>.` : 'Nenhum cliente encontrado com esse nome.'}</li>`;
+    return;
+  }
+  lista.innerHTML = achados.map((c) => {
+    const ult = ultimoPedidoDe(c.codigo);
+    const resumoUlt = ult
+      ? `${dataCurta(hojeISO(new Date(ult.criadoEm)))} · ${ult.itens.map((i) => `${i.quantidade}× ${i.produto}`).join(', ')}`
+      : '';
+    return `
+    <li class="item item-cliente">
+      <div class="item-topo"><span class="codigo">${codigoTexto(c.codigo)}</span><span class="item-nome">${esc(c.nome)}</span></div>
+      <dl class="ficha">
+        <dt>Endereço:</dt><dd>${esc(c.endereco)}</dd>
+        ${c.referencia ? `<dt>Ref.:</dt><dd>${esc(c.referencia)}</dd>` : ''}
+        ${c.telefone ? `<dt>Telefone:</dt><dd><a href="tel:${esc(c.telefone.replace(/[^\d+]/g, ''))}">${esc(c.telefone)}</a></dd>` : ''}
+      </dl>
+      ${resumoUlt ? `<p class="ultimo">Último pedido: ${esc(resumoUlt)}</p>` : ''}
+      <div class="acoes">
+        <button type="button" class="btn pequeno ok" data-acao="pedido-cliente" data-id="${c.codigo}">Novo pedido</button>
+        ${c.lat != null ? `<a class="btn pequeno" href="${esc(linkGoogleMaps(c))}" target="_blank" rel="noopener">Maps</a>
+        <a class="btn pequeno" href="${esc(linkWaze(c))}" target="_blank" rel="noopener">Waze</a>` : ''}
+      </div>
+      <div class="item-acoes">
+        <button type="button" class="btn-texto" data-acao="editar-cliente" data-id="${c.codigo}">Editar</button>
+        <button type="button" class="btn-texto" data-acao="excluir-cliente" data-id="${c.codigo}">Excluir</button>
+      </div>
+    </li>`;
+  }).join('');
+}
+
+$('#btn-pdf-clientes').addEventListener('click', async () => {
+  if (!estado.clientes.length) { avisar('Ainda não há clientes na agenda.', 'erro'); return; }
+  const ok = await baixarPdf({
+    tipo: 'clientes',
+    data: hojeISO(),
+    arquivo: `clientes-${hojeISO()}.pdf`,
+    clientes: [...estado.clientes].sort((a, b) => a.codigo - b.codigo)
+  });
+  if (ok) avisar('Lista de clientes gerada.', 'ok');
+});
 
 function excluirPedido(id) {
   const p = pedidoPorId(id);
@@ -716,6 +1078,14 @@ function alternarEntregue(id) {
   if (estado.rota) desenharRotaNoMapa();
 }
 
+// Telefone e referência vêm da agenda (se o pedido for de um cliente cadastrado).
+function telefoneDoPedido(p) {
+  const c = p.codigoCliente != null ? clientePorCodigo(p.codigoCliente) : null;
+  if (!c) return '';
+  return (c.referencia ? `<dt>Ref.:</dt><dd>${esc(c.referencia)}</dd>` : '') +
+    (c.telefone ? `<dt>Telefone:</dt><dd><a href="tel:${esc(c.telefone.replace(/[^\d+]/g, ''))}">${esc(c.telefone)}</a></dd>` : '');
+}
+
 const textoItens = (n) => `${n} ${n === 1 ? 'item' : 'itens'}`;
 
 // Ficha do pedido: Cliente e Endereço com rótulos, produtos numa tabelinha
@@ -731,8 +1101,9 @@ function htmlPedido(p, extras = '') {
   return `
     ${entregue ? `<span class="etiqueta ok">Entregue às ${hora(p.entregueEm)}</span>` : ''}
     <dl class="ficha">
-      <dt>Cliente:</dt><dd class="item-nome">${esc(p.cliente)}</dd>
+      <dt>Cliente:</dt><dd class="item-nome">${p.codigoCliente != null ? `<span class="codigo">${codigoTexto(p.codigoCliente)}</span> ` : ''}${esc(p.cliente)}</dd>
       <dt>Endereço:</dt><dd>${esc(p.endereco)}</dd>
+      ${telefoneDoPedido(p)}
     </dl>
     <table class="tabela-produtos">
       <thead><tr><th class="qtd">Qtd</th><th>Produto</th><th class="sub">Subtotal</th></tr></thead>
@@ -772,6 +1143,9 @@ document.addEventListener('click', (e) => {
     editar: () => editarPedido(id),
     excluir: () => excluirPedido(id),
     'pdf-historico': () => pdfDoHistorico(id),
+    'pedido-cliente': () => novoPedidoParaCliente(Number(id)),
+    'editar-cliente': () => abrirFormCliente(clientePorCodigo(Number(id))),
+    'excluir-cliente': () => excluirCliente(Number(id)),
     'excluir-historico': () => excluirHistorico(id)
   };
   if (acoes[b.dataset.acao]) acoes[b.dataset.acao]();
@@ -1228,9 +1602,11 @@ function textoPdf(s) {
 async function gerarPdf(dia) {
   const { PDFDocument, StandardFonts, rgb } = await carregarPdfLib();
   // Dias finalizados já guardam o cálculo (com o preço daquele dia); senão, calcula agora.
-  const combustivel = dia.combustivel !== undefined ? dia.combustivel : await calcularCombustivel(dia);
+  const listaDeClientes = dia.tipo === 'clientes';
+  const combustivel = listaDeClientes ? null
+    : (dia.combustivel !== undefined ? dia.combustivel : await calcularCombustivel(dia));
   const doc = await PDFDocument.create();
-  doc.setTitle(`Relatório de entregas ${dataCurta(dia.data)}`);
+  doc.setTitle(listaDeClientes ? `Lista de clientes ${dataCurta(dia.data)}` : `Relatório de entregas ${dataCurta(dia.data)}`);
   const fonte = await doc.embedFont(StandardFonts.Helvetica);
   const negrito = await doc.embedFont(StandardFonts.HelveticaBold);
 
@@ -1313,112 +1689,133 @@ async function gerarPdf(dia) {
     });
   }
 
-  // ---- Cabeçalho ----
-  novaPagina();
-  pagina.drawRectangle({ x: 0, y: A - 6, width: L, height: 6, color: laranja });
-  escrever('Relatório de entregas', M, y - 18, { tam: 20, f: negrito });
-  y -= 36;
-  escrever(dataLonga(dia.data), M, y, { tam: 11, cor: cinza });
-  y -= 14;
-  if (dia.base) { escrever('Ponto de saída: ' + dia.base, M, y, { tam: 9.5, cor: cinza }); y -= 12; }
-
-  // ---- Quadro de resumo ----
-  const s = resumoDe(dia.pedidos);
-  const caixas = [
-    [`${s.entregues} de ${s.total}`, 'pedidos entregues'],
-    [dinheiro(s.valorEntregue), 'valor entregue'],
-    [String(s.itensEntregues), 'itens entregues'],
-    [dia.rota ? km(dia.rota.distanciaM) : '-', dia.rota ? 'rota planejada (' + duracao(dia.rota.duracaoMs) + ')' : 'rota planejada']
-  ];
-  y -= 12;
-  const lc = larguraUtil / 4;
-  caixas.forEach(([v, rot], i) => {
-    const x = M + i * lc;
-    pagina.drawRectangle({ x: x + 2, y: y - 44, width: lc - 4, height: 46, color: rgb(0.96, 0.96, 0.97) });
-    escrever(v, x + 10, y - 20, { tam: 14, f: negrito });
-    escrever(rot, x + 10, y - 35, { tam: 8, cor: cinza });
-  });
-  y -= 56;
-
-  // ---- Gasto estimado com combustível (só aparece aqui, no PDF) ----
-  if (combustivel) {
-    pagina.drawRectangle({ x: M + 2, y: y - 30, width: larguraUtil - 4, height: 32, color: rgb(1, 0.945, 0.902) });
-    escrever('Gasto estimado com combustível', M + 12, y - 19, { tam: 11, f: negrito });
-    const valorTxt = dinheiro(combustivel.valor);
-    escrever(valorTxt, M + larguraUtil - 12 - negrito.widthOfTextAtSize(textoPdf(valorTxt), 14), y - 20, { tam: 14, f: negrito, cor: laranja });
-    y -= 42;
-  }
-
-  const colunas = [
-    { titulo: '#', largura: 20 },
-    { titulo: 'Hora', largura: 34 },
-    { titulo: 'Cliente', largura: 82 },
-    { titulo: 'Endereço', largura: 128 },
-    { titulo: 'Produtos', largura: 165 },
-    { titulo: 'Itens', largura: 26, alinhar: 'dir' },
-    { titulo: 'Total', largura: 60, alinhar: 'dir' }
-  ];
-  // Cada produto numa linha: "2x Botijão 13 kg (R$ 110,00 cada)" e a observação no fim.
-  const celulaProdutos = (p) => [
-    ...p.itens.map((i) => `${i.quantidade}x ${i.produto} (${dinheiro(i.preco)} cada)`),
-    ...(p.obs ? ['Obs.: ' + p.obs] : [])
-  ];
-
-  // ---- Entregas feitas (na ordem real em que aconteceram) ----
-  const feitos = dia.pedidos.filter((p) => p.status === 'entregue')
-    .sort((a, b) => String(a.entregueEm).localeCompare(String(b.entregueEm)));
-  titulo('Entregas realizadas (na ordem em que foram feitas)');
-  if (feitos.length) {
-    tabela(colunas,
-      feitos.map((p, i) => [String(i + 1), hora(p.entregueEm), p.cliente, p.endereco, celulaProdutos(p), String(p.quantidade), dinheiro(p.valor)]),
-      ['', '', 'Total', '', '', String(s.itensEntregues), dinheiro(s.valorEntregue)]);
+  if (listaDeClientes) {
+    // ---- PDF da agenda: código, nome, endereço e telefone de cada cliente ----
+    novaPagina();
+    pagina.drawRectangle({ x: 0, y: A - 6, width: L, height: 6, color: laranja });
+    escrever('Lista de clientes', M, y - 18, { tam: 20, f: negrito });
+    y -= 36;
+    escrever(`${dia.clientes.length} ${dia.clientes.length === 1 ? 'cliente' : 'clientes'} · ${dataLonga(dia.data)}`, M, y, { tam: 11, cor: cinza });
+    y -= 10;
+    tabela([
+      { titulo: 'Código', largura: 50 },
+      { titulo: 'Nome', largura: 130 },
+      { titulo: 'Endereço', largura: 230 },
+      { titulo: 'Telefone', largura: 105 }
+    ], dia.clientes.map((c) => [
+      codigoTexto(c.codigo),
+      c.nome,
+      [c.endereco, ...(c.referencia ? ['Ref.: ' + c.referencia] : [])],
+      c.telefone || '-'
+    ]));
   } else {
-    y -= 6; escrever('Nenhuma entrega registrada.', M, y, { cor: cinza }); y -= 10;
-  }
+    // ---- Cabeçalho ----
+    novaPagina();
+    pagina.drawRectangle({ x: 0, y: A - 6, width: L, height: 6, color: laranja });
+    escrever('Relatório de entregas', M, y - 18, { tam: 20, f: negrito });
+    y -= 36;
+    escrever(dataLonga(dia.data), M, y, { tam: 11, cor: cinza });
+    y -= 14;
+    if (dia.base) { escrever('Ponto de saída: ' + dia.base, M, y, { tam: 9.5, cor: cinza }); y -= 12; }
 
-  // ---- Produtos entregues (somados) ----
-  const prods = produtosEntregues(dia.pedidos);
-  if (prods.length) {
-    titulo('Produtos entregues no dia');
-    tabela([
-      { titulo: 'Produto', largura: 355 },
-      { titulo: 'Quantidade', largura: 70, alinhar: 'dir' },
-      { titulo: 'Valor', largura: 90, alinhar: 'dir' }
-    ], prods.map((x) => [x.produto, String(x.quantidade), dinheiro(x.valor)]),
-    ['Total', String(s.itensEntregues), dinheiro(s.valorEntregue)]);
-  }
-
-  // ---- Pendentes ----
-  const naoFeitos = dia.pedidos.filter((p) => p.status !== 'entregue');
-  if (naoFeitos.length) {
-    titulo('Pedidos não entregues');
-    tabela(colunas.map((c) => (c.titulo === 'Hora' ? { ...c, titulo: '' } : c)),
-      naoFeitos.map((p, i) => [String(i + 1), '', p.cliente, p.endereco, celulaProdutos(p), String(p.quantidade), dinheiro(p.valor)]),
-      ['', '', 'Total', '', '', String(naoFeitos.reduce((t, p) => t + p.quantidade, 0)), dinheiro(naoFeitos.reduce((t, p) => t + p.valor, 0))]);
-  }
-
-  // ---- Rota planejada ----
-  if (dia.rota) {
-    const r = dia.rota;
-    const porId = Object.fromEntries(dia.pedidos.map((p) => [p.id, p]));
-    titulo('Rota planejada pelo app');
-    y -= 4;
-    escrever(`Calculada às ${hora(r.calculadaEm)} · ${km(r.distanciaM)} · ${duracao(r.duracaoMs)} dirigindo` + (r.aproximada ? ' (estimativa em linha reta)' : ''), M, y, { tam: 9, cor: cinza });
-    y -= 6;
-    const linhasRota = [['S', 'Saída', r.origemTexto || '', '']];
-    r.ordem.forEach((id, i) => {
-      const p = porId[id];
-      const t = (r.trechos || [])[i];
-      if (p) linhasRota.push([String(i + 1), p.cliente, p.endereco, t ? `${km(t.distanciaM)} · ${duracao(t.duracaoMs)}` : '']);
+    // ---- Quadro de resumo ----
+    const s = resumoDe(dia.pedidos);
+    const caixas = [
+      [`${s.entregues} de ${s.total}`, 'pedidos entregues'],
+      [dinheiro(s.valorEntregue), 'valor entregue'],
+      [String(s.itensEntregues), 'itens entregues'],
+      [dia.rota ? km(dia.rota.distanciaM) : '-', dia.rota ? 'rota planejada (' + duracao(dia.rota.duracaoMs) + ')' : 'rota planejada']
+    ];
+    y -= 12;
+    const lc = larguraUtil / 4;
+    caixas.forEach(([v, rot], i) => {
+      const x = M + i * lc;
+      pagina.drawRectangle({ x: x + 2, y: y - 44, width: lc - 4, height: 46, color: rgb(0.96, 0.96, 0.97) });
+      escrever(v, x + 10, y - 20, { tam: 14, f: negrito });
+      escrever(rot, x + 10, y - 35, { tam: 8, cor: cinza });
     });
-    const tv = (r.trechos || [])[r.ordem.length];
-    linhasRota.push(['S', 'Volta', r.destinoTexto || '', tv ? `${km(tv.distanciaM)} · ${duracao(tv.duracaoMs)}` : '']);
-    tabela([
-      { titulo: 'Ordem', largura: 40 },
-      { titulo: 'Parada', largura: 120 },
-      { titulo: 'Endereço', largura: 245 },
-      { titulo: 'Trecho', largura: 110, alinhar: 'dir' }
-    ], linhasRota);
+    y -= 56;
+
+    // ---- Gasto estimado com combustível (só aparece aqui, no PDF) ----
+    if (combustivel) {
+      pagina.drawRectangle({ x: M + 2, y: y - 30, width: larguraUtil - 4, height: 32, color: rgb(1, 0.945, 0.902) });
+      escrever('Gasto estimado com combustível', M + 12, y - 19, { tam: 11, f: negrito });
+      const valorTxt = dinheiro(combustivel.valor);
+      escrever(valorTxt, M + larguraUtil - 12 - negrito.widthOfTextAtSize(textoPdf(valorTxt), 14), y - 20, { tam: 14, f: negrito, cor: laranja });
+      y -= 42;
+    }
+
+    const colunas = [
+      { titulo: '#', largura: 20 },
+      { titulo: 'Hora', largura: 34 },
+      { titulo: 'Cliente', largura: 82 },
+      { titulo: 'Endereço', largura: 128 },
+      { titulo: 'Produtos', largura: 165 },
+      { titulo: 'Itens', largura: 26, alinhar: 'dir' },
+      { titulo: 'Total', largura: 60, alinhar: 'dir' }
+    ];
+    // Cada produto numa linha: "2x Botijão 13 kg (R$ 110,00 cada)" e a observação no fim.
+    const celulaProdutos = (p) => [
+      ...p.itens.map((i) => `${i.quantidade}x ${i.produto} (${dinheiro(i.preco)} cada)`),
+      ...(p.obs ? ['Obs.: ' + p.obs] : [])
+    ];
+
+    // ---- Entregas feitas (na ordem real em que aconteceram) ----
+    const feitos = dia.pedidos.filter((p) => p.status === 'entregue')
+      .sort((a, b) => String(a.entregueEm).localeCompare(String(b.entregueEm)));
+    titulo('Entregas realizadas (na ordem em que foram feitas)');
+    if (feitos.length) {
+      tabela(colunas,
+        feitos.map((p, i) => [String(i + 1), hora(p.entregueEm), nomeComCodigo(p), p.endereco, celulaProdutos(p), String(p.quantidade), dinheiro(p.valor)]),
+        ['', '', 'Total', '', '', String(s.itensEntregues), dinheiro(s.valorEntregue)]);
+    } else {
+      y -= 6; escrever('Nenhuma entrega registrada.', M, y, { cor: cinza }); y -= 10;
+    }
+
+    // ---- Produtos entregues (somados) ----
+    const prods = produtosEntregues(dia.pedidos);
+    if (prods.length) {
+      titulo('Produtos entregues no dia');
+      tabela([
+        { titulo: 'Produto', largura: 355 },
+        { titulo: 'Quantidade', largura: 70, alinhar: 'dir' },
+        { titulo: 'Valor', largura: 90, alinhar: 'dir' }
+      ], prods.map((x) => [x.produto, String(x.quantidade), dinheiro(x.valor)]),
+      ['Total', String(s.itensEntregues), dinheiro(s.valorEntregue)]);
+    }
+
+    // ---- Pendentes ----
+    const naoFeitos = dia.pedidos.filter((p) => p.status !== 'entregue');
+    if (naoFeitos.length) {
+      titulo('Pedidos não entregues');
+      tabela(colunas.map((c) => (c.titulo === 'Hora' ? { ...c, titulo: '' } : c)),
+        naoFeitos.map((p, i) => [String(i + 1), '', nomeComCodigo(p), p.endereco, celulaProdutos(p), String(p.quantidade), dinheiro(p.valor)]),
+        ['', '', 'Total', '', '', String(naoFeitos.reduce((t, p) => t + p.quantidade, 0)), dinheiro(naoFeitos.reduce((t, p) => t + p.valor, 0))]);
+    }
+
+    // ---- Rota planejada ----
+    if (dia.rota) {
+      const r = dia.rota;
+      const porId = Object.fromEntries(dia.pedidos.map((p) => [p.id, p]));
+      titulo('Rota planejada pelo app');
+      y -= 4;
+      escrever(`Calculada às ${hora(r.calculadaEm)} · ${km(r.distanciaM)} · ${duracao(r.duracaoMs)} dirigindo` + (r.aproximada ? ' (estimativa em linha reta)' : ''), M, y, { tam: 9, cor: cinza });
+      y -= 6;
+      const linhasRota = [['S', 'Saída', r.origemTexto || '', '']];
+      r.ordem.forEach((id, i) => {
+        const p = porId[id];
+        const t = (r.trechos || [])[i];
+        if (p) linhasRota.push([String(i + 1), nomeComCodigo(p), p.endereco, t ? `${km(t.distanciaM)} · ${duracao(t.duracaoMs)}` : '']);
+      });
+      const tv = (r.trechos || [])[r.ordem.length];
+      linhasRota.push(['S', 'Volta', r.destinoTexto || '', tv ? `${km(tv.distanciaM)} · ${duracao(tv.duracaoMs)}` : '']);
+      tabela([
+        { titulo: 'Ordem', largura: 40 },
+        { titulo: 'Parada', largura: 120 },
+        { titulo: 'Endereço', largura: 245 },
+        { titulo: 'Trecho', largura: 110, alinhar: 'dir' }
+      ], linhasRota);
+    }
   }
 
   // ---- Rodapé com número das páginas ----
@@ -1437,7 +1834,7 @@ async function gerarPdf(dia) {
 async function baixarPdf(dia) {
   try {
     const blob = await gerarPdf(dia);
-    baixarArquivo(blob, `entregas-${dia.data}.pdf`);
+    baixarArquivo(blob, dia.arquivo || `entregas-${dia.data}.pdf`);
     return true;
   } catch (e) {
     console.error(e);
@@ -1461,7 +1858,9 @@ $('#btn-finalizar').addEventListener('click', async () => {
   const dia = diaAtual();
   // Calcula o combustível uma vez e guarda junto com o dia (o PDF do histórico usa este valor).
   try { dia.combustivel = await calcularCombustivel(dia); } catch (e) { dia.combustivel = null; }
-  const registro = Object.assign({ id: novoId(), finalizadoEm: new Date().toISOString() }, dia);
+  const registro = normalizarDia(JSON.parse(JSON.stringify(
+    Object.assign({ id: novoId(), finalizadoEm: new Date().toISOString() }, dia))));
+  await historicoPronto; // garante que o histórico já foi carregado antes de acrescentar
   estado.historico.unshift(registro);
   estado.pedidos = estado.pedidos.filter((p) => p.status !== 'entregue');
   estado.rota = null;
@@ -1537,7 +1936,8 @@ formConfig.addEventListener('submit', async (e) => {
 $('#btn-exportar').addEventListener('click', () => {
   const dados = {
     app: 'entregas-do-dia', versao: 2, exportadoEm: new Date().toISOString(),
-    pedidos: estado.pedidos, rota: estado.rota, historico: estado.historico, config: estado.config
+    pedidos: estado.pedidos, rota: estado.rota, historico: estado.historico, config: estado.config,
+    clientes: estado.clientes, proximoCodigo: estado.proximoCodigo
   };
   baixarArquivo(new Blob([JSON.stringify(dados, null, 2)], { type: 'application/json' }), `backup-entregas-${hojeISO()}.json`);
 });
@@ -1552,8 +1952,11 @@ $('#arquivo-importar').addEventListener('change', async (e) => {
     if (!confirm('Substituir os dados deste aparelho pelos do backup?')) return;
     estado.pedidos = dados.pedidos.map(normalizarPedido);
     estado.rota = dados.rota || null;
-    estado.historico = (Array.isArray(dados.historico) ? dados.historico : [])
-      .map((h) => Object.assign(h, { pedidos: (h.pedidos || []).map(normalizarPedido) }));
+    await historicoPronto;
+    estado.historico = (Array.isArray(dados.historico) ? dados.historico : []).map(normalizarDia);
+    estado.clientes = Array.isArray(dados.clientes) ? dados.clientes : [];
+    estado.proximoCodigo = Math.max(Number(dados.proximoCodigo) || 1, ...estado.clientes.map((x) => x.codigo + 1), 1);
+    salvarClientes();
     const c = dados.config || {};
     estado.config = { base: c.base || '', baseLat: c.baseLat ?? null, baseLng: c.baseLng ?? null };
     salvarPedidos(); salvarRota(); salvarHistorico(); salvarConfig();
@@ -1594,6 +1997,7 @@ function renderizarTudo() {
   renderizarTopo();
   renderizarCatalogo();
   renderizarPedidos();
+  renderizarClientes();
   renderizarRota();
   renderizarRelatorio();
 }
@@ -1602,6 +2006,12 @@ adicionarLinhaItem();
 renderizarTudo();
 if (estado.config.baseLat == null) mostrarAba('ajustes');
 preencherAjustes();
+
+// O histórico chega um instante depois (vem do IndexedDB).
+const historicoPronto = carregarHistorico().then(() => { renderizarRelatorio(); renderizarCatalogo(); });
+
+// Pede ao navegador para não apagar os dados do app quando o celular ficar sem espaço.
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
 // Permite instalar o app e abrir sem internet (só funciona em https ou localhost).
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {

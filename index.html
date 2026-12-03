@@ -35,6 +35,16 @@
       <form id="form-pedido" class="cartao" novalidate>
         <h2 id="titulo-form">Novo pedido</h2>
 
+        <div class="campo">
+          <label for="f-busca-cliente">Cliente da agenda (código ou nome)</label>
+          <input id="f-busca-cliente" autocomplete="off" inputmode="search" placeholder="Ex.: 304 ou Maria">
+          <ul id="f-sugestoes" class="resultados"></ul>
+          <div id="f-vinculo" class="vinculo" hidden>
+            <span>Cliente <span id="f-vinculo-codigo" class="codigo"></span> <b id="f-vinculo-nome"></b></span>
+            <button type="button" id="f-desvincular" class="btn-texto">Trocar</button>
+          </div>
+        </div>
+
         <label class="campo">
           <span>Nome do cliente</span>
           <input id="f-cliente" autocomplete="off" required>
@@ -69,6 +79,11 @@
           <textarea id="f-obs" rows="2" placeholder="Ex.: entregar na portaria, troco para R$ 100"></textarea>
         </label>
 
+        <label id="f-agenda-caixa" class="check">
+          <input type="checkbox" id="f-salvar-agenda" checked>
+          <span>Salvar este cliente na agenda (ele ganha um código)</span>
+        </label>
+
         <p id="erro-form" class="erro-form" role="alert"></p>
 
         <div class="acoes">
@@ -82,6 +97,61 @@
         <span id="contagem" class="sub"></span>
       </div>
       <ul id="lista-pedidos" class="lista"></ul>
+    </section>
+
+    <!-- ============ ABA CLIENTES ============ -->
+    <section id="aba-clientes" class="aba" aria-labelledby="tab-clientes">
+      <div class="cartao">
+        <h2>Encontrar cliente</h2>
+        <input id="k-busca" autocomplete="off" inputmode="search" placeholder="Código (ex.: 304) ou nome" aria-label="Buscar cliente por código ou nome">
+        <div class="acoes">
+          <button type="button" id="btn-novo-cliente" class="btn primario">+ Novo cliente</button>
+          <button type="button" id="btn-pdf-clientes" class="btn">Lista de clientes em PDF</button>
+        </div>
+      </div>
+
+      <form id="form-cliente" class="cartao" novalidate hidden>
+        <h2 id="k-titulo">Novo cliente</h2>
+        <p class="sub">Código: <span id="k-codigo" class="codigo"></span></p>
+
+        <label class="campo">
+          <span>Nome</span>
+          <input id="k-nome" autocomplete="off">
+        </label>
+
+        <div class="campo">
+          <label for="k-endereco">Endereço</label>
+          <div class="busca">
+            <input id="k-endereco" autocomplete="off" placeholder="Rua, número, bairro, cidade">
+            <button type="button" id="k-endereco-buscar" class="btn">Localizar</button>
+          </div>
+          <small id="k-endereco-dica" class="dica"></small>
+          <ul id="k-endereco-resultados" class="resultados"></ul>
+          <div id="k-endereco-mapa" class="mini-mapa" hidden></div>
+          <button type="button" id="k-endereco-manual" class="btn-texto">Não achou? Marcar o local no mapa</button>
+        </div>
+
+        <label class="campo">
+          <span>Telefone (opcional)</span>
+          <input id="k-telefone" type="tel" inputmode="tel" autocomplete="off" placeholder="(85) 99999-0000">
+        </label>
+        <label class="campo">
+          <span>Ponto de referência (opcional)</span>
+          <input id="k-referencia" autocomplete="off" placeholder="Ex.: casa azul, ao lado da padaria">
+        </label>
+
+        <p id="k-erro" class="erro-form" role="alert"></p>
+        <div class="acoes">
+          <button type="submit" id="k-salvar" class="btn primario">Salvar cliente</button>
+          <button type="button" id="k-cancelar" class="btn">Cancelar</button>
+        </div>
+      </form>
+
+      <div class="lista-cabecalho">
+        <h2>Clientes</h2>
+        <span id="k-contagem" class="sub"></span>
+      </div>
+      <ul id="lista-clientes" class="lista"></ul>
     </section>
 
     <!-- ============ ABA 2: ROTA ============ -->
@@ -175,6 +245,10 @@
     <button type="button" id="tab-pedidos" class="tab ativa" data-aba="pedidos" role="tab">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg>
       <span>Pedidos</span>
+    </button>
+    <button type="button" id="tab-clientes" class="tab" data-aba="clientes" role="tab">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5 M16 4.8a3.5 3.5 0 0 1 0 6.4 M18.5 14.8c1.6.8 2.6 2.5 3 5.2"/></svg>
+      <span>Clientes</span>
     </button>
     <button type="button" id="tab-rota" class="tab" data-aba="rota" role="tab">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H15a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h6.5"/></svg>

@@ -4,6 +4,8 @@ App para cadastrar os pedidos do dia, organizar a melhor ordem de entrega e gera
 
 É um **PWA** (Progressive Web App): um site que se instala no celular como se fosse um aplicativo. Funciona em Android, iPhone e computador, e não precisa de loja de apps.
 
+**Endereço publicado:** https://heberholanda01.github.io/entregas/ (GitHub Pages, repositório `HeberHolanda01/entregas`).
+
 **Tudo gratuito, sem chave e sem cartão.** Os mapas, a busca de endereços e o cálculo das rotas usam serviços abertos do OpenStreetMap.
 
 ---
@@ -75,6 +77,13 @@ Toda vez que mudar um arquivo, envie de novo e **aumente a versão** no começo 
    - Em **Produtos**, informe cada produto com a **quantidade** e o **preço de cada unidade**. Para pedir mais de um produto, toque em **+ Adicionar produto**; o **×** remove a linha. O total do pedido é calculado sozinho.
    - Os produtos já vendidos aparecem como sugestão ao digitar, e o app preenche o último preço usado.
    - Use **Observação** para recados como "entregar na portaria" ou "troco para R$ 100".
+**Agenda de clientes (códigos):**
+- Todo cliente cadastrado ganha um **código de 3 dígitos** (001, 002, 003...), na ordem de cadastro. Um código excluído **nunca é reaproveitado**, para os relatórios antigos não confundirem pessoas.
+- **Cadastrar:** aba **Clientes → + Novo cliente** (nome, endereço com Localizar, telefone e ponto de referência opcionais). Ou, mais fácil: ao salvar um pedido de alguém novo, deixe marcada a opção **"Salvar este cliente na agenda"**, e ele ganha o próximo código. Se o nome e o endereço forem iguais aos de alguém já cadastrado, o app usa o código existente em vez de duplicar.
+- **Fazer pedido pelo código:** no topo do pedido, digite o código (ex.: **304**) ou parte do nome e toque no cliente. Nome, endereço e pino do mapa são preenchidos sozinhos.
+- **Descobrir o código de alguém:** na aba **Clientes**, digite o nome (aparece o código) ou o código (aparece a ficha). O botão **Lista de clientes em PDF** gera a lista completa com todos os códigos, para imprimir ou guardar.
+- O código aparece no pedido, na rota e no relatório em PDF (ex.: "002 - Maria Souza"). Cada cliente mostra também o **último pedido** e tem botões **Novo pedido**, **Maps** e **Waze**.
+
 2. **Rota:** toque em **Calcular melhor rota**. As paradas aparecem numeradas na melhor ordem.
    - **Maps** e **Waze** abrem a navegação até a parada.
    - **Entregue** registra a entrega com o horário.
@@ -91,7 +100,7 @@ O PDF traz o resumo do dia; as entregas na ordem em que aconteceram (horário, c
 
 ## 7. Onde ficam os dados
 
-Tudo fica guardado **no próprio aparelho** (no `localStorage` do navegador), sem servidor e sem custo. Por isso:
+Tudo fica guardado **no próprio aparelho**, sem servidor e sem custo: pedidos do dia, rota, ajustes e a agenda de clientes no `localStorage`, e o histórico de dias no IndexedDB, que tem muito mais espaço. O backup leva tudo, inclusive a agenda e o contador de códigos. Por isso:
 
 - Os dados de um celular não aparecem em outro.
 - Se o navegador for limpo, os dados são apagados. Use **Ajustes → Exportar dados** de vez em quando e guarde o arquivo no Google Drive ou no WhatsApp.
@@ -118,6 +127,7 @@ No `app.js`, procure pelos títulos `=====`:
 2. **Dados:** `ler()` e `gravar()` no `localStorage`, o formato de cada pedido (com a lista `itens`) e `normalizarPedido()`, que converte pedidos da versão antiga.
 3. **Mapas e endereços:** `carregarLeaflet()` carrega o mapa; `buscarEndereco()` consulta o Nominatim (respeitando 1 busca por segundo e guardando resultados repetidos); `criarSeletorEndereco()` monta o campo + Localizar + mini-mapa com pino arrastável; `desenharRotaNoMapa()` desenha a linha e os pinos numerados.
 4. **Pedidos:** a lista de produtos de cada pedido (`adicionarLinhaItem`, `lerItens`), o catálogo de produtos já vendidos (`catalogo`), validação, adicionar, editar, excluir e marcar como entregue. A ficha com rótulos (Cliente, Endereço, Produtos, Obs., Total) é montada em `htmlPedido`.
+4b. **Agenda de clientes:** `criarCliente()` dá o próximo código (`estado.proximoCodigo`, que só cresce); `procurarClientes()` busca por código ou nome sem acento; `vincularCliente()` preenche o pedido a partir do cliente; `codigoParaPedido()` decide, ao salvar, se usa um código existente ou cria um novo.
 5. **Rota:** `calcularRota()` é o coração do app. Ela chama o serviço `trip` do OSRM, que devolve em `waypoint_index` a posição de cada parada na melhor sequência. `ordemEstimada()` é o plano B (vizinho mais próximo + melhoria "2-opt").
 6. **Relatório:** `gerarPdf()` desenha o PDF com tabelas e quebra de página; finalizar o dia move tudo para o histórico.
 7. **Ajustes e backup:** ponto de saída, exportar e importar.

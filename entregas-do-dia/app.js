@@ -1,0 +1,1611 @@
+/*
+  Entregas do Dia — lógica do app
+  ------------------------------------------------------------
+  Organização deste arquivo (procure pelos títulos ===):
+    1. Utilidades (formatar dinheiro, datas, etc.)
+    2. Dados: ler e salvar no aparelho (localStorage)
+    3. Mapas e endereços (OpenStreetMap, gratuito)
+    4. Pedidos: formulário e lista
+    5. Rota: calcular a melhor ordem e mostrar no mapa
+    6. Relatório: resumo, PDF e histórico
+    7. Ajustes e backup
+    8. Navegação entre abas e inicialização
+*/
+'use strict';
+{
+
+// ================= 1. UTILIDADES =================
+
+const $ = (seletor) => document.querySelector(seletor);
+
+const moeda = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
+const dinheiro = (v) => moeda.format(Number(v) || 0);
+
+// Evita que textos digitados virem HTML (segurança básica).
+function esc(texto) {
+  return String(texto ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+
+function novoId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+// Data de hoje no fuso do aparelho, no formato AAAA-MM-DD.
+function hojeISO(d = new Date()) {
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const dia = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${m}-${dia}`;
+}
+
+// "2026-12-02" -> "quarta-feira, 02/12/2026"
+function dataLonga(iso) {
+  const [a, m, d] = iso.split('-').map(Number);
+  return new Date(a, m - 1, d).toLocaleDateString('pt-BR', {
+    weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric'
+  });
+}
+function dataCurta(iso) {
+  const [a, m, d] = iso.split('-');
+  return `${d}/${m}/${a}`;
+}
+function hora(isoCompleto) {
+  if (!isoCompleto) return '';
+  return new Date(isoCompleto).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+}
+
+function km(metros) {
+  const v = (Number(metros) || 0) / 1000;
+  return v.toLocaleString('pt-BR', { maximumFractionDigits: v < 10 ? 1 : 0 }) + ' km';
+}
+function duracao(ms) {
+  const min = Math.round((Number(ms) || 0) / 60000);
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60);
+  const resto = min % 60;
+  return resto ? `${h} h ${resto} min` : `${h} h`;
+}
+
+// Aceita "12,50", "1.234,56", "R$ 30" ou "30.5" e devolve um número.
+function lerValor(texto) {
+  let s = String(texto || '').replace(/[R$\s]/g, '');
+  if (s.includes(',')) s = s.replace(/\./g, '').replace(',', '.');
+  const n = Number(s);
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : NaN;
+}
+
+// Aviso rápido que aparece embaixo da tela.
+let timerToast = null;
+function avisar(msg, tipo = '') {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = 'toast visivel ' + tipo;
+  clearTimeout(timerToast);
+  timerToast = setTimeout(() => { t.className = 'toast'; }, tipo === 'erro' ? 6000 : 3200);
+}
+
+// Baixa um arquivo gerado pelo app (PDF ou backup).
+function baixarArquivo(blob, nome) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = nome;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+// Converte um objeto de coordenada (com lat/lng como número ou função) em {lat, lng} simples.
+function paraLatLng(p) {
+  if (!p) return null;
+  if (p.position) p = p.position;
+  const lat = typeof p.lat === 'function' ? p.lat() : p.lat;
+  const lng = typeof p.lng === 'function' ? p.lng() : p.lng;
+  return (typeof lat === 'number' && typeof lng === 'number') ? { lat, lng } : null;
+}
+
+function posicaoAtual() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject(new Error('Este aparelho não informa a localização.'));
+    navigator.geolocation.getCurrentPosition(
+      (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+      () => reject(new Error('Não consegui pegar sua localização. Verifique se o GPS e a permissão estão ligados.')),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+    );
+  });
+}
+
+// ================= 2. DADOS NO APARELHO =================
+
+const CHAVES = {
+  pedidos: 'entregas.pedidos',
+  rota: 'entregas.rota',
+  config: 'entregas.config',
+  historico: 'entregas.historico'
+};
+
+function ler(chave, padrao) {
+  try {
+    const v = localStorage.getItem(chave);
+    return v ? JSON.parse(v) : padrao;
+  } catch (e) {
+    return padrao;
+  }
+}
+function gravar(chave, valor) {
+  try {
+    localStorage.setItem(chave, JSON.stringify(valor));
+  } catch (e) {
+    avisar('Não foi possível salvar no aparelho (memória cheia?).', 'erro');
+  }
+}
+
+/*
+  Formato de um pedido:
+  { id, cliente, endereco, lat, lng,
+    itens: [{ produto, quantidade, preco }],   // preco = preço de uma unidade
+    obs,                                        // observação livre (opcional)
+    valor, quantidade,                          // totais, calculados a partir dos itens
+    status: 'pendente' | 'entregue', criadoEm, entregueEm }
+
+  Formato da rota calculada:
+  { ordem: [ids na melhor sequência], trechos: [{distanciaM, duracaoMs}],
+    distanciaM, duracaoMs, caminho: [{lat,lng}], origemTexto, calculadaEm }
+*/
+
+const centavos = (v) => Math.round(v * 100) / 100;
+
+// Recalcula o valor total e o número de itens a partir da lista de produtos.
+function recalcularTotais(p) {
+  p.valor = centavos(p.itens.reduce((s, i) => s + i.quantidade * i.preco, 0));
+  p.quantidade = p.itens.reduce((s, i) => s + i.quantidade, 0);
+  return p;
+}
+
+// Pedidos da versão antiga (só "descrição" e valor total) viram um pedido com lista de produtos.
+function normalizarPedido(p) {
+  if (!Array.isArray(p.itens) || !p.itens.length) {
+    const qtd = Number(p.quantidade) || 1;
+    const valor = Number(p.valor) || 0;
+    const unitario = valor / qtd;
+    p.itens = Math.abs(unitario * 100 - Math.round(unitario * 100)) < 1e-6
+      ? [{ produto: p.descricao || 'Pedido', quantidade: qtd, preco: centavos(unitario) }]
+      : [{ produto: `${p.descricao || 'Pedido'} (${qtd} un.)`, quantidade: 1, preco: valor }];
+  }
+  p.obs = p.obs || '';
+  delete p.descricao;
+  return recalcularTotais(p);
+}
+
+const estado = {
+  pedidos: ler(CHAVES.pedidos, []).map(normalizarPedido),
+  rota: ler(CHAVES.rota, null),
+  config: Object.assign({ base: '', baseLat: null, baseLng: null }, ler(CHAVES.config, {})),
+  historico: ler(CHAVES.historico, []).map((h) => Object.assign(h, { pedidos: (h.pedidos || []).map(normalizarPedido) })),
+  editandoId: null,
+  enderecoEscolhido: null // {lat, lng} do endereço que está no formulário
+};
+
+function salvarPedidos() { gravar(CHAVES.pedidos, estado.pedidos); }
+function salvarRota() { gravar(CHAVES.rota, estado.rota); }
+function salvarConfig() { gravar(CHAVES.config, estado.config); }
+function salvarHistorico() { gravar(CHAVES.historico, estado.historico); }
+
+const pedidoPorId = (id) => estado.pedidos.find((p) => p.id === id);
+const pendentes = () => estado.pedidos.filter((p) => p.status === 'pendente');
+const entregues = () => estado.pedidos.filter((p) => p.status === 'entregue');
+
+// ================= 3. MAPAS E ENDEREÇOS (OpenStreetMap, gratuito) =================
+/*
+  Serviços usados, todos gratuitos e sem chave:
+  - Leaflet: a biblioteca que desenha o mapa na tela.
+  - OpenStreetMap: as imagens do mapa.
+  - Nominatim: transforma o endereço digitado em coordenadas (latitude/longitude).
+    Regras de uso: no máximo 1 busca por segundo e nada de sugestões automáticas
+    enquanto a pessoa digita. Por isso existe o botão "Localizar".
+  - OSRM (seção 5): calcula o caminho e a melhor ordem das paradas.
+*/
+const LEAFLET_JS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+const LEAFLET_CSS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+const CREDITOS_MAPA = '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>' +
+  ' · <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener">corrigir o mapa</a>';
+
+let promessaLeaflet = null;
+function carregarLeaflet() {
+  if (window.L) return Promise.resolve(window.L);
+  if (!promessaLeaflet) {
+    promessaLeaflet = new Promise((resolve, reject) => {
+      const css = document.createElement('link');
+      css.rel = 'stylesheet';
+      css.href = LEAFLET_CSS;
+      document.head.appendChild(css);
+      const s = document.createElement('script');
+      s.src = LEAFLET_JS;
+      s.onload = () => resolve(window.L);
+      s.onerror = () => {
+        promessaLeaflet = null;
+        s.remove();
+        reject(new Error('Sem internet para carregar o mapa.'));
+      };
+      document.head.appendChild(s);
+    });
+  }
+  return promessaLeaflet;
+}
+
+// Guardamos os mapas criados para reajustá-los quando a aba aparece
+// (um mapa criado numa aba escondida fica com tamanho zero).
+const mapasCriados = new Set();
+
+function criarMapa(elemento, centro, zoom) {
+  const m = L.map(elemento).setView([centro.lat, centro.lng], zoom);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: CREDITOS_MAPA }).addTo(m);
+  m._vista = { lat: centro.lat, lng: centro.lng, zoom };
+  mapasCriados.add(m);
+  return m;
+}
+
+function reajustarMapas() {
+  mapasCriados.forEach((m) => {
+    if (!m.getContainer().offsetWidth) return; // mapa escondido
+    m.invalidateSize();
+    if (m._vista) m.setView([m._vista.lat, m._vista.lng], m._vista.zoom);
+  });
+}
+
+function centroPadrao() {
+  const { baseLat, baseLng } = estado.config;
+  return baseLat != null ? { lat: baseLat, lng: baseLng } : { lat: -14.2, lng: -51.9 };
+}
+
+function iconePino(texto, classe) {
+  return L.divIcon({
+    className: 'icone-pino',
+    html: `<div class="pino ${classe || ''}"><span>${esc(texto)}</span></div>`,
+    iconSize: [32, 32],
+    iconAnchor: [16, 39]
+  });
+}
+
+// ---- Busca de endereço (Nominatim) ----
+const cacheBuscas = new Map();
+let ultimaBusca = 0;
+
+async function buscarEndereco(texto) {
+  const q = texto.trim();
+  if (cacheBuscas.has(q)) return cacheBuscas.get(q);
+  // Respeita o limite de 1 busca por segundo.
+  const espera = 1100 - (Date.now() - ultimaBusca);
+  if (espera > 0) await new Promise((r) => setTimeout(r, espera));
+  ultimaBusca = Date.now();
+
+  const params = new URLSearchParams({ format: 'jsonv2', q, countrycodes: 'br', limit: '5', 'accept-language': 'pt-BR' });
+  const { baseLat, baseLng } = estado.config;
+  if (baseLat != null) {
+    // Dá preferência a resultados perto do ponto de saída (sem excluir os outros).
+    params.set('viewbox', [baseLng - 0.4, baseLat + 0.4, baseLng + 0.4, baseLat - 0.4].join(','));
+  }
+  let resp;
+  try {
+    resp = await fetch('https://nominatim.openstreetmap.org/search?' + params);
+  } catch (e) {
+    throw new Error('Sem internet para buscar o endereço.');
+  }
+  if (!resp.ok) throw new Error('A busca de endereços não respondeu agora. Tente de novo em instantes.');
+  const dados = await resp.json();
+  const lista = dados.map((d) => ({ texto: d.display_name, lat: Number(d.lat), lng: Number(d.lon) }));
+  cacheBuscas.set(q, lista);
+  return lista;
+}
+
+// "Rua X, 10, Bairro, Fortaleza, Região..., Ceará, Brasil" -> as 4 primeiras partes
+const textoCurto = (t) => String(t).split(',').slice(0, 4).join(',').trim();
+
+/*
+  Componente reutilizável de endereço: campo + botão Localizar + lista de
+  resultados + mini-mapa com pino arrastável. Usado no pedido e no ponto de saída.
+  Os elementos seguem o padrão de ids: prefixo, prefixo-buscar, prefixo-resultados,
+  prefixo-dica, prefixo-mapa e prefixo-manual.
+*/
+function criarSeletorEndereco(prefixo, aoDefinir) {
+  const input = $('#' + prefixo);
+  const botao = $('#' + prefixo + '-buscar');
+  const lista = $('#' + prefixo + '-resultados');
+  const dica = $('#' + prefixo + '-dica');
+  const caixaMapa = $('#' + prefixo + '-mapa');
+  const botaoManual = $('#' + prefixo + '-manual');
+  let mini = null;
+  let pino = null;
+  let resultados = [];
+
+  const mostrarDica = (txt, ok) => { dica.textContent = txt; dica.className = 'dica' + (ok ? ' ok' : ''); };
+
+  function limpar() {
+    lista.innerHTML = '';
+    resultados = [];
+    caixaMapa.hidden = true;
+    mostrarDica('');
+  }
+
+  function definir(pos, mensagem) {
+    aoDefinir({ lat: pos.lat, lng: pos.lng });
+    if (mini) mini._vista = { lat: pos.lat, lng: pos.lng, zoom: mini.getZoom() };
+    mostrarDica(mensagem || 'Local confirmado.', true);
+  }
+
+  async function mostrarMapa(pos, zoom) {
+    await carregarLeaflet();
+    caixaMapa.hidden = false;
+    if (!mini) {
+      mini = criarMapa(caixaMapa, pos, zoom);
+      pino = L.marker([pos.lat, pos.lng], { draggable: true, icon: iconePino('', '') }).addTo(mini);
+      pino.on('dragend', () => {
+        const p = pino.getLatLng();
+        definir({ lat: p.lat, lng: p.lng }, 'Posição ajustada no mapa.');
+      });
+      mini.on('click', (e) => {
+        pino.setLatLng(e.latlng);
+        definir({ lat: e.latlng.lat, lng: e.latlng.lng }, 'Local marcado no mapa.');
+      });
+    } else {
+      pino.setLatLng([pos.lat, pos.lng]);
+    }
+    mini._vista = { lat: pos.lat, lng: pos.lng, zoom };
+    mini.invalidateSize();
+    mini.setView([pos.lat, pos.lng], zoom);
+  }
+
+  async function escolher(r) {
+    lista.innerHTML = '';
+    definir(r, 'Encontrado: ' + textoCurto(r.texto) + '. Se o pino não estiver no lugar exato, arraste-o.');
+    try { await mostrarMapa(r, 17); } catch (e) { /* sem mapa: a posição já ficou guardada */ }
+  }
+
+  async function buscar() {
+    const q = input.value.trim();
+    if (q.length < 5) { mostrarDica('Digite o endereço primeiro (rua, número, bairro e cidade).'); return; }
+    const textoBotao = botao.textContent;
+    botao.disabled = true;
+    botao.textContent = 'Buscando…';
+    try {
+      resultados = await buscarEndereco(q);
+      if (!resultados.length) {
+        lista.innerHTML = '';
+        mostrarDica('Não encontrei. Tente só rua, bairro e cidade, ou use "Marcar o local no mapa".');
+        return;
+      }
+      if (resultados.length === 1) { await escolher(resultados[0]); return; }
+      lista.innerHTML = resultados.map((r, i) => `<li><button type="button" data-i="${i}">${esc(r.texto)}</button></li>`).join('');
+      mostrarDica('Toque no endereço certo:');
+    } catch (e) {
+      mostrarDica(e.message);
+    } finally {
+      botao.disabled = false;
+      botao.textContent = textoBotao;
+    }
+  }
+
+  lista.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-i]');
+    if (b) escolher(resultados[Number(b.dataset.i)]);
+  });
+  botao.addEventListener('click', buscar);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); buscar(); } });
+  // Mudou o texto? O local antigo deixa de valer até localizar de novo.
+  input.addEventListener('input', () => { aoDefinir(null); limpar(); });
+  if (botaoManual) {
+    botaoManual.addEventListener('click', async () => {
+      lista.innerHTML = '';
+      try {
+        await mostrarMapa(centroPadrao(), estado.config.baseLat != null ? 14 : 4);
+        mostrarDica('Toque no mapa no local exato (dá para aproximar com os dedos).');
+      } catch (e) {
+        mostrarDica(e.message);
+      }
+    });
+  }
+
+  return {
+    limpar,
+    // Mostra um local já salvo (ao editar).
+    mostrar(pos, mensagem) {
+      definir(pos, mensagem);
+      mostrarMapa(pos, 17).catch(() => {});
+    },
+    // Usado ao salvar sem ter tocado em Localizar: pega o primeiro resultado.
+    async buscarPrimeiro() {
+      const r = await buscarEndereco(input.value.trim());
+      if (!r.length) return null;
+      await escolher(r[0]);
+      return r[0];
+    }
+  };
+}
+
+// ---- Mapa da rota ----
+let mapaRota = null;
+let camadaRota = null;
+
+async function desenharRotaNoMapa() {
+  const r = estado.rota;
+  if (!r) return;
+  try {
+    await carregarLeaflet();
+  } catch (e) {
+    return;
+  }
+  const el = $('#mapa');
+  if (!mapaRota) {
+    el.innerHTML = '';
+    mapaRota = criarMapa(el, centroPadrao(), 12);
+    mapaRota.attributionControl.addAttribution('Rotas: <a href="https://routing.openstreetmap.de/about.html" target="_blank" rel="noopener">OSRM · FOSSGIS</a>');
+  }
+  mapaRota.invalidateSize();
+  if (camadaRota) camadaRota.remove();
+  camadaRota = L.featureGroup().addTo(mapaRota);
+
+  if (r.caminho && r.caminho.length) {
+    L.polyline(r.caminho.map((p) => [p.lat, p.lng]), {
+      color: '#e8590c', weight: 5, opacity: 0.9, dashArray: r.aproximada ? '8 10' : null
+    }).addTo(camadaRota);
+  }
+  if (r.origemPos) L.marker([r.origemPos.lat, r.origemPos.lng], { icon: iconePino('S', 'base'), title: r.origemTexto }).addTo(camadaRota);
+  if (r.destinoPos && (!r.origemPos || distanciaReta(r.origemPos, r.destinoPos) > 30)) {
+    L.marker([r.destinoPos.lat, r.destinoPos.lng], { icon: iconePino('S', 'base'), title: r.destinoTexto }).addTo(camadaRota);
+  }
+  r.ordem.forEach((id, i) => {
+    const p = pedidoPorId(id);
+    if (!p || p.lat == null) return;
+    L.marker([p.lat, p.lng], {
+      icon: iconePino(String(i + 1), p.status === 'entregue' ? 'entregue' : ''),
+      title: `${i + 1}. ${p.cliente}`
+    }).addTo(camadaRota);
+  });
+
+  const limites = camadaRota.getBounds();
+  if (limites.isValid()) {
+    mapaRota.fitBounds(limites, { padding: [30, 30] });
+    const c = mapaRota.getCenter();
+    mapaRota._vista = { lat: c.lat, lng: c.lng, zoom: mapaRota.getZoom() };
+  }
+}
+
+function limparMapa() {
+  if (camadaRota) { camadaRota.remove(); camadaRota = null; }
+}
+
+// ================= 4. PEDIDOS =================
+
+const form = $('#form-pedido');
+const campos = {
+  cliente: $('#f-cliente'),
+  endereco: $('#f-endereco'),
+  obs: $('#f-obs')
+};
+
+// Quando o local do endereço é definido (Localizar, pino ou toque no mapa), guardamos aqui.
+const seletorPedido = criarSeletorEndereco('f-endereco', (pos) => { estado.enderecoEscolhido = pos; });
+
+// ---- Lista de produtos do pedido ----
+const caixaItens = $('#f-itens');
+const valorNoCampo = (v) => Number(v).toFixed(2).replace('.', ',');
+const chaveProduto = (nome) => String(nome).trim().toLowerCase();
+
+// Catálogo: todos os produtos já vendidos, com o último preço usado.
+// Serve para sugerir o nome e preencher o preço sozinho.
+function catalogo() {
+  const mapa = new Map();
+  const todos = [...[...estado.historico].reverse().flatMap((h) => h.pedidos), ...estado.pedidos];
+  todos.forEach((p) => (p.itens || []).forEach((i) => {
+    if (i.produto) mapa.set(chaveProduto(i.produto), { nome: i.produto, preco: i.preco });
+  }));
+  return mapa;
+}
+
+function renderizarCatalogo() {
+  const opcoes = [...catalogo().values()].sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+  $('#catalogo-produtos').innerHTML = opcoes.map((o) => `<option value="${esc(o.nome)}"></option>`).join('');
+}
+
+function adicionarLinhaItem(item = {}) {
+  const linha = document.createElement('div');
+  linha.className = 'item-linha';
+  linha.innerHTML = `
+    <label class="mini nome"><span>Produto</span>
+      <input data-campo="nome" list="catalogo-produtos" placeholder="Ex.: Botijão 13 kg" autocomplete="off"></label>
+    <label class="mini"><span>Quantidade</span>
+      <input data-campo="qtd" type="number" inputmode="numeric" min="1" step="1"></label>
+    <label class="mini"><span>Preço de cada (R$)</span>
+      <input data-campo="preco" inputmode="decimal" placeholder="0,00" autocomplete="off"></label>
+    <button type="button" class="remover" aria-label="Remover produto" title="Remover produto">×</button>`;
+  linha.querySelector('[data-campo="nome"]').value = item.produto || '';
+  linha.querySelector('[data-campo="qtd"]').value = item.quantidade || 1;
+  linha.querySelector('[data-campo="preco"]').value = item.preco != null ? valorNoCampo(item.preco) : '';
+  caixaItens.appendChild(linha);
+  atualizarItens();
+  return linha;
+}
+
+function lerItens() {
+  return [...caixaItens.querySelectorAll('.item-linha')].map((l) => {
+    const precoTexto = l.querySelector('[data-campo="preco"]').value.trim();
+    return {
+      linha: l,
+      produto: l.querySelector('[data-campo="nome"]').value.trim(),
+      quantidade: Number(l.querySelector('[data-campo="qtd"]').value),
+      precoTexto,
+      preco: precoTexto ? lerValor(precoTexto) : NaN
+    };
+  });
+}
+
+// Atualiza o total na tela e impede remover a última linha.
+function atualizarItens() {
+  const linhas = caixaItens.querySelectorAll('.item-linha');
+  linhas.forEach((l) => { l.querySelector('.remover').disabled = linhas.length === 1; });
+  const total = lerItens().reduce((s, i) => (
+    Number.isFinite(i.preco) && i.quantidade > 0 ? s + i.quantidade * i.preco : s), 0);
+  $('#f-total').textContent = dinheiro(total);
+}
+
+caixaItens.addEventListener('input', (e) => {
+  const campo = e.target;
+  if (campo.dataset.campo === 'nome') {
+    // Produto já conhecido e preço vazio? Preenche com o último preço usado.
+    const conhecido = catalogo().get(chaveProduto(campo.value));
+    const campoPreco = campo.closest('.item-linha').querySelector('[data-campo="preco"]');
+    if (conhecido && !campoPreco.value.trim()) campoPreco.value = valorNoCampo(conhecido.preco);
+  }
+  campo.removeAttribute('aria-invalid');
+  atualizarItens();
+});
+caixaItens.addEventListener('click', (e) => {
+  const botao = e.target.closest('.remover');
+  if (botao && caixaItens.children.length > 1) {
+    botao.closest('.item-linha').remove();
+    atualizarItens();
+  }
+});
+$('#btn-add-item').addEventListener('click', () => {
+  adicionarLinhaItem().querySelector('[data-campo="nome"]').focus();
+});
+
+function validarFormulario() {
+  const erros = [];
+  form.querySelectorAll('[aria-invalid]').forEach((c) => c.removeAttribute('aria-invalid'));
+  const marcar = (el) => el.setAttribute('aria-invalid', 'true');
+  if (!campos.cliente.value.trim()) { erros.push('o nome do cliente'); marcar(campos.cliente); }
+  if (campos.endereco.value.trim().length < 5) { erros.push('o endereço'); marcar(campos.endereco); }
+
+  // Linhas totalmente vazias são ignoradas.
+  const itens = lerItens().filter((i) => i.produto || i.precoTexto);
+  if (!itens.length) {
+    erros.push('pelo menos um produto');
+    marcar(caixaItens.querySelector('[data-campo="nome"]'));
+  }
+  let itemInvalido = false;
+  itens.forEach((i) => {
+    if (!i.produto) { itemInvalido = true; marcar(i.linha.querySelector('[data-campo="nome"]')); }
+    if (!Number.isInteger(i.quantidade) || i.quantidade < 1) { itemInvalido = true; marcar(i.linha.querySelector('[data-campo="qtd"]')); }
+    if (!Number.isFinite(i.preco) || i.preco < 0) { itemInvalido = true; marcar(i.linha.querySelector('[data-campo="preco"]')); }
+  });
+  if (itemInvalido) erros.push('nome, quantidade e preço de cada produto');
+  return { erros, itens: itens.map(({ produto, quantidade, preco }) => ({ produto, quantidade, preco: centavos(preco) })) };
+}
+
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const { erros, itens } = validarFormulario();
+  if (erros.length) {
+    $('#erro-form').textContent = 'Preencha ' + erros.join(', ') + '.';
+    return;
+  }
+  $('#erro-form').textContent = '';
+
+  // Sem local definido? Tenta localizar automaticamente pelo texto do endereço.
+  if (!estado.enderecoEscolhido) {
+    const botao = $('#btn-salvar');
+    const textoBotao = botao.textContent;
+    botao.disabled = true;
+    botao.textContent = 'Localizando endereço…';
+    let achou = null;
+    try { achou = await seletorPedido.buscarPrimeiro(); } catch (err) { /* tratado abaixo */ }
+    botao.disabled = false;
+    botao.textContent = textoBotao;
+    if (!achou) {
+      $('#erro-form').textContent = 'Não encontrei esse endereço no mapa. Toque em "Marcar o local no mapa" e indique o ponto da entrega.';
+      campos.endereco.setAttribute('aria-invalid', 'true');
+      return;
+    }
+    $('#erro-form').textContent = '';
+  }
+
+  const local = estado.enderecoEscolhido;
+  const dados = recalcularTotais({
+    cliente: campos.cliente.value.trim(),
+    endereco: campos.endereco.value.trim(),
+    itens,
+    obs: campos.obs.value.trim(),
+    lat: local.lat,
+    lng: local.lng
+  });
+
+  if (estado.editandoId) {
+    const p = pedidoPorId(estado.editandoId);
+    if (p) {
+      const mudouLocal = p.lat !== dados.lat || p.lng !== dados.lng;
+      Object.assign(p, dados);
+      if (mudouLocal && estado.rota && estado.rota.ordem.includes(p.id)) {
+        estado.rota.alterada = true;
+        salvarRota();
+      }
+    }
+    avisar('Pedido atualizado.', 'ok');
+  } else {
+    estado.pedidos.push(Object.assign({
+      id: novoId(),
+      status: 'pendente',
+      criadoEm: new Date().toISOString(),
+      entregueEm: null
+    }, dados));
+    avisar('Pedido adicionado.', 'ok');
+  }
+  salvarPedidos();
+  limparFormulario();
+  renderizarTudo();
+});
+
+function limparFormulario() {
+  form.reset();
+  caixaItens.innerHTML = '';
+  adicionarLinhaItem();
+  estado.editandoId = null;
+  estado.enderecoEscolhido = null;
+  seletorPedido.limpar();
+  $('#titulo-form').textContent = 'Novo pedido';
+  $('#btn-salvar').textContent = 'Adicionar pedido';
+  $('#btn-cancelar').hidden = true;
+  $('#erro-form').textContent = '';
+  form.querySelectorAll('[aria-invalid]').forEach((c) => c.removeAttribute('aria-invalid'));
+}
+$('#btn-cancelar').addEventListener('click', limparFormulario);
+
+function editarPedido(id) {
+  const p = pedidoPorId(id);
+  if (!p) return;
+  limparFormulario();
+  estado.editandoId = id;
+  campos.cliente.value = p.cliente;
+  campos.endereco.value = p.endereco;
+  campos.obs.value = p.obs || '';
+  caixaItens.innerHTML = '';
+  p.itens.forEach((i) => adicionarLinhaItem(i));
+  $('#titulo-form').textContent = 'Editar pedido';
+  $('#btn-salvar').textContent = 'Salvar alterações';
+  $('#btn-cancelar').hidden = false;
+  mostrarAba('pedidos');
+  if (p.lat != null) seletorPedido.mostrar({ lat: p.lat, lng: p.lng }, 'Local salvo deste pedido. Arraste o pino se precisar ajustar.');
+  form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  campos.cliente.focus({ preventScroll: true });
+}
+
+function excluirPedido(id) {
+  const p = pedidoPorId(id);
+  if (!p || !confirm(`Excluir o pedido de ${p.cliente}?`)) return;
+  estado.pedidos = estado.pedidos.filter((x) => x.id !== id);
+  if (estado.editandoId === id) limparFormulario();
+  salvarPedidos();
+  renderizarTudo();
+}
+
+function alternarEntregue(id) {
+  const p = pedidoPorId(id);
+  if (!p) return;
+  if (p.status === 'entregue') {
+    p.status = 'pendente';
+    p.entregueEm = null;
+  } else {
+    p.status = 'entregue';
+    p.entregueEm = new Date().toISOString();
+    avisar(`Entrega para ${p.cliente} registrada.`, 'ok');
+  }
+  salvarPedidos();
+  renderizarTudo();
+  if (estado.rota) desenharRotaNoMapa();
+}
+
+const textoItens = (n) => `${n} ${n === 1 ? 'item' : 'itens'}`;
+
+// Ficha do pedido: Cliente e Endereço com rótulos, produtos numa tabelinha
+// (quantidade, produto com o preço de cada, subtotal), total em destaque e observação.
+function htmlPedido(p, extras = '') {
+  const entregue = p.status === 'entregue';
+  const linhas = p.itens.map((i) => `
+        <tr>
+          <td class="qtd">${i.quantidade}×</td>
+          <td>${esc(i.produto)}<small>${dinheiro(i.preco)} cada</small></td>
+          <td class="sub">${dinheiro(i.quantidade * i.preco)}</td>
+        </tr>`).join('');
+  return `
+    ${entregue ? `<span class="etiqueta ok">Entregue às ${hora(p.entregueEm)}</span>` : ''}
+    <dl class="ficha">
+      <dt>Cliente:</dt><dd class="item-nome">${esc(p.cliente)}</dd>
+      <dt>Endereço:</dt><dd>${esc(p.endereco)}</dd>
+    </dl>
+    <table class="tabela-produtos">
+      <thead><tr><th class="qtd">Qtd</th><th>Produto</th><th class="sub">Subtotal</th></tr></thead>
+      <tbody>${linhas}</tbody>
+      <tfoot><tr><td colspan="2">Total <span>· ${textoItens(p.quantidade)}</span></td><td class="sub">${dinheiro(p.valor)}</td></tr></tfoot>
+    </table>
+    ${p.obs ? `<p class="obs"><b>Obs.:</b> ${esc(p.obs)}</p>` : ''}
+    ${extras}`;
+}
+
+function renderizarPedidos() {
+  const lista = $('#lista-pedidos');
+  const todos = [...pendentes(), ...entregues()];
+  $('#contagem').textContent = todos.length ? `${pendentes().length} a entregar · ${entregues().length} entregues` : '';
+  if (!todos.length) {
+    lista.innerHTML = '<li class="vazio">Nenhum pedido ainda. Cadastre o primeiro acima.</li>';
+    return;
+  }
+  lista.innerHTML = todos.map((p) => `
+    <li class="item ${p.status === 'entregue' ? 'entregue' : ''}">
+      ${htmlPedido(p, `
+        <div class="item-acoes">
+          <button type="button" class="btn-texto" data-acao="entregue" data-id="${esc(p.id)}">${p.status === 'entregue' ? 'Desfazer entrega' : 'Marcar entregue'}</button>
+          <button type="button" class="btn-texto" data-acao="editar" data-id="${esc(p.id)}">Editar</button>
+          <button type="button" class="btn-texto" data-acao="excluir" data-id="${esc(p.id)}">Excluir</button>
+        </div>`)}
+    </li>`).join('');
+}
+
+// Um único "ouvinte" para os botões das listas (mais simples que um por botão).
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-acao]');
+  if (!b) return;
+  const id = b.dataset.id;
+  const acoes = {
+    entregue: () => alternarEntregue(id),
+    editar: () => editarPedido(id),
+    excluir: () => excluirPedido(id),
+    'pdf-historico': () => pdfDoHistorico(id),
+    'excluir-historico': () => excluirHistorico(id)
+  };
+  if (acoes[b.dataset.acao]) acoes[b.dataset.acao]();
+});
+
+// ================= 5. ROTA =================
+/*
+  A melhor ordem das paradas é calculada pelo OSRM (serviço "trip"), um
+  roteador gratuito que usa as ruas do OpenStreetMap. Tentamos primeiro o
+  servidor público da FOSSGIS e, se ele não responder, o servidor de
+  demonstração do projeto OSRM. Se nenhum responder, o app ainda estima a
+  ordem sozinho, em linha reta (plano B), para não deixar ninguém na mão.
+*/
+const LIMITE_PARADAS = 40;
+const SERVIDORES_ROTA = [
+  'https://routing.openstreetmap.de/routed-car',
+  'https://router.project-osrm.org'
+];
+
+function rotaDesatualizada() {
+  const r = estado.rota;
+  if (!r) return false;
+  if (r.alterada) return true;
+  const naRota = new Set(r.ordem);
+  return pendentes().some((p) => !naRota.has(p.id)) || r.ordem.some((id) => !pedidoPorId(id));
+}
+
+// Distância em linha reta entre dois pontos, em metros (fórmula de Haversine).
+function distanciaReta(a, b) {
+  const R = 6371000;
+  const rad = (x) => (x * Math.PI) / 180;
+  const dLat = rad(b.lat - a.lat);
+  const dLng = rad(b.lng - a.lng);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+// Pede ao OSRM a melhor ordem. pontos[0] é sempre a partida.
+// voltarAoInicio = true: termina onde começou. false: termina no último ponto.
+async function pedirRotaOsrm(pontos, voltarAoInicio) {
+  const coords = pontos.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
+  const opcoes = voltarAoInicio ? 'roundtrip=true&source=first' : 'roundtrip=false&source=first&destination=last';
+  let ultimoErro = null;
+  for (const servidor of SERVIDORES_ROTA) {
+    try {
+      const resp = await fetch(`${servidor}/trip/v1/driving/${coords}?${opcoes}&overview=full&geometries=geojson`);
+      const dados = await resp.json().catch(() => null);
+      if (!resp.ok || !dados || dados.code !== 'Ok') {
+        throw new Error((dados && (dados.message || dados.code)) || 'HTTP ' + resp.status);
+      }
+      if (!dados.trips || dados.trips.length !== 1) throw new Error('Algum endereço não tem ligação por ruas com os outros.');
+      return dados;
+    } catch (e) {
+      ultimoErro = e;
+    }
+  }
+  throw ultimoErro || new Error('Servidor de rotas sem resposta.');
+}
+
+// Plano B: vizinho mais próximo + melhoria "2-opt", tudo em linha reta.
+// Devolve os índices dos pontos na ordem de visita (sem repetir a volta).
+function ordemEstimada(pontos, voltarAoInicio) {
+  const n = pontos.length;
+  const fim = voltarAoInicio ? 0 : n - 1;
+  const livres = new Set([...Array(n).keys()].filter((i) => i !== 0 && i !== fim));
+  let ordem = [0];
+  while (livres.size) {
+    const atual = pontos[ordem[ordem.length - 1]];
+    let melhor = null;
+    let menor = Infinity;
+    livres.forEach((i) => {
+      const d = distanciaReta(atual, pontos[i]);
+      if (d < menor) { menor = d; melhor = i; }
+    });
+    ordem.push(melhor);
+    livres.delete(melhor);
+  }
+  ordem.push(fim);
+  const custo = (o) => o.reduce((s, _, k) => (k ? s + distanciaReta(pontos[o[k - 1]], pontos[o[k]]) : 0), 0);
+  let melhorou = true;
+  while (melhorou) {
+    melhorou = false;
+    for (let i = 1; i < ordem.length - 2; i++) {
+      for (let j = i + 1; j < ordem.length - 1; j++) {
+        const nova = ordem.slice(0, i).concat(ordem.slice(i, j + 1).reverse(), ordem.slice(j + 1));
+        if (custo(nova) + 1 < custo(ordem)) { ordem = nova; melhorou = true; }
+      }
+    }
+  }
+  return voltarAoInicio ? ordem.slice(0, -1) : ordem;
+}
+
+async function calcularRota(usarGps) {
+  const cfg = estado.config;
+  if (cfg.baseLat == null) {
+    avisar('Defina e localize o ponto de saída em Ajustes.', 'erro');
+    mostrarAba('ajustes');
+    return;
+  }
+  let paradas = pendentes();
+  if (!paradas.length) {
+    avisar('Não há entregas pendentes para calcular.', 'erro');
+    return;
+  }
+  const semLocal = paradas.filter((p) => p.lat == null);
+  if (semLocal.length) {
+    avisar(`Sem local no mapa: ${semLocal.map((p) => p.cliente).join(', ')}. Edite o pedido e toque em Localizar.`, 'erro');
+    paradas = paradas.filter((p) => p.lat != null);
+    if (!paradas.length) return;
+  }
+  if (paradas.length > LIMITE_PARADAS) {
+    avisar(`Calculei as ${LIMITE_PARADAS} primeiras paradas. Depois de entregá-las, calcule de novo.`, 'erro');
+    paradas = paradas.slice(0, LIMITE_PARADAS);
+  }
+
+  const botao = usarGps ? $('#btn-recalcular-gps') : $('#btn-calcular');
+  const textoOriginal = botao.textContent;
+  botao.disabled = true;
+  botao.textContent = 'Calculando…';
+
+  try {
+    const base = { lat: cfg.baseLat, lng: cfg.baseLng };
+    const origem = usarGps ? await posicaoAtual() : base;
+    const voltar = !usarGps;
+    // Com GPS: sai de onde você está e termina no ponto de saída.
+    const pontos = usarGps ? [origem, ...paradas, base] : [base, ...paradas];
+
+    let visita, trechos, distanciaM, duracaoMs, caminho;
+    let aproximada = false;
+    try {
+      const d = await pedirRotaOsrm(pontos, voltar);
+      const viagem = d.trips[0];
+      // waypoints[i].waypoint_index diz em que posição da viagem o ponto i ficou.
+      visita = d.waypoints
+        .map((w, i) => ({ i, posicao: w.waypoint_index }))
+        .sort((a, b) => a.posicao - b.posicao)
+        .map((x) => x.i);
+      trechos = viagem.legs.map((l) => ({ distanciaM: l.distance, duracaoMs: l.duration * 1000 }));
+      distanciaM = viagem.distance;
+      duracaoMs = viagem.duration * 1000;
+      caminho = viagem.geometry.coordinates.map(([lng, lat]) => ({ lat, lng }));
+    } catch (erroServidor) {
+      console.warn('Servidor de rotas indisponível, usando estimativa:', erroServidor);
+      visita = ordemEstimada(pontos, voltar);
+      const sequencia = voltar ? [...visita, 0] : visita;
+      trechos = [];
+      for (let k = 1; k < sequencia.length; k++) {
+        const m = distanciaReta(pontos[sequencia[k - 1]], pontos[sequencia[k]]) * 1.3; // ruas não são retas
+        trechos.push({ distanciaM: m, duracaoMs: (m / 7) * 1000 }); // ~25 km/h na cidade
+      }
+      distanciaM = trechos.reduce((s, t) => s + t.distanciaM, 0);
+      duracaoMs = trechos.reduce((s, t) => s + t.duracaoMs, 0);
+      caminho = sequencia.map((i) => pontos[i]);
+      aproximada = true;
+    }
+
+    // Tira da sequência a partida (índice 0) e, no modo GPS, o ponto final (ponto de saída).
+    const ultimoIndice = pontos.length - 1;
+    const ordenadas = visita
+      .filter((i) => i !== 0 && !(usarGps && i === ultimoIndice))
+      .map((i) => paradas[i - 1]);
+
+    if (caminho.length > 1500) { // guarda menos pontos para não lotar a memória
+      const passo = Math.ceil(caminho.length / 1500);
+      caminho = caminho.filter((_, i) => i % passo === 0 || i === caminho.length - 1);
+    }
+
+    estado.rota = {
+      ordem: ordenadas.map((p) => p.id),
+      trechos,
+      distanciaM,
+      duracaoMs,
+      caminho,
+      origemPos: origem,
+      destinoPos: base,
+      origemTexto: usarGps ? 'Sua localização' : (cfg.base || 'Ponto de saída'),
+      destinoTexto: cfg.base || 'Ponto de saída',
+      calculadaEm: new Date().toISOString(),
+      alterada: false,
+      aproximada
+    };
+    salvarRota();
+    renderizarTudo();
+    await desenharRotaNoMapa();
+    if (aproximada) avisar('O servidor de rotas não respondeu. Fiz uma ordem estimada em linha reta; tente calcular de novo mais tarde.', 'erro');
+    else avisar('Rota calculada! Siga a ordem numerada.', 'ok');
+  } catch (e) {
+    console.error(e);
+    avisar('Não consegui calcular a rota: ' + (e.message || e), 'erro');
+  } finally {
+    botao.disabled = false;
+    botao.textContent = textoOriginal;
+  }
+}
+
+$('#btn-calcular').addEventListener('click', () => calcularRota(false));
+$('#btn-recalcular-gps').addEventListener('click', () => calcularRota(true));
+
+// Links para navegar com os apps que já estão no celular (gratuitos, sem chave).
+const linkGoogleMaps = (p) => `https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=${p.lat},${p.lng}`;
+const linkWaze = (p) => `https://waze.com/ul?ll=${p.lat},${p.lng}&navigate=yes`;
+
+function linkRotaCompleta(ids) {
+  const cfg = estado.config;
+  const pontos = ids.map(pedidoPorId).filter(Boolean).map((p) => `${p.lat},${p.lng}`);
+  return 'https://www.google.com/maps/dir/?api=1&travelmode=driving' +
+    '&destination=' + encodeURIComponent(`${cfg.baseLat},${cfg.baseLng}`) +
+    '&waypoints=' + encodeURIComponent(pontos.join('|'));
+}
+
+function renderizarRota() {
+  const r = estado.rota;
+  const lista = $('#lista-rota');
+  const aviso = $('#rota-aviso');
+  const numeros = $('#rota-numeros');
+  const link = $('#link-rota-completa');
+  const nPend = pendentes().length;
+
+  if (!r) {
+    numeros.innerHTML = `
+      <div class="numero"><b>${nPend}</b><span>entregas a fazer</span></div>
+      <div class="numero"><b>${dinheiro(pendentes().reduce((s, p) => s + p.valor, 0))}</b><span>a receber</span></div>`;
+    aviso.hidden = true;
+    link.hidden = true;
+    lista.innerHTML = nPend
+      ? '<li class="vazio">Toque em <b>Calcular melhor rota</b> para o app organizar a ordem das entregas.</li>'
+      : '<li class="vazio">Cadastre pedidos na aba Pedidos para montar a rota.</li>';
+    return;
+  }
+
+  const idsRota = r.ordem.filter((id) => pedidoPorId(id));
+  const faltam = idsRota.filter((id) => pedidoPorId(id).status === 'pendente');
+  numeros.innerHTML = `
+    <div class="numero"><b>${faltam.length} de ${idsRota.length}</b><span>paradas a fazer</span></div>
+    <div class="numero"><b>${r.aproximada ? '~' : ''}${km(r.distanciaM)}</b><span>distância total</span></div>
+    <div class="numero"><b>${r.aproximada ? '~' : ''}${duracao(r.duracaoMs)}</b><span>tempo dirigindo</span></div>`;
+
+  const avisos = [];
+  if (rotaDesatualizada()) avisos.push('Os pedidos mudaram depois do cálculo. Toque em "Calcular melhor rota" para atualizar a ordem.');
+  if (r.aproximada) avisos.push('Ordem estimada em linha reta porque o servidor de rotas não respondeu. Calcule de novo quando puder.');
+  aviso.textContent = avisos.join(' ');
+  aviso.hidden = !avisos.length;
+
+  // O link com todas as paradas funciona bem até 9 paradas no app do Google Maps.
+  if (faltam.length >= 2 && faltam.length <= 9) {
+    link.href = linkRotaCompleta(faltam);
+    link.hidden = false;
+  } else {
+    link.hidden = true;
+  }
+
+  const t = r.trechos || [];
+  const itens = [];
+  itens.push(`
+    <li class="parada base">
+      <div class="bolinha">S</div>
+      <div class="item"><span class="item-nome">Saída</span><p class="item-end">${esc(r.origemTexto)} · ${hora(r.calculadaEm)}</p></div>
+    </li>`);
+  r.ordem.forEach((id, i) => {
+    const p = pedidoPorId(id);
+    if (!p) return;
+    const trecho = t[i] ? `<p class="trecho">${km(t[i].distanciaM)} · ${duracao(t[i].duracaoMs)} desde a parada anterior</p>` : '';
+    const navegar = p.lat != null
+      ? `<a class="btn pequeno" href="${esc(linkGoogleMaps(p))}" target="_blank" rel="noopener">Maps</a>
+         <a class="btn pequeno" href="${esc(linkWaze(p))}" target="_blank" rel="noopener">Waze</a>`
+      : '';
+    itens.push(`
+      <li class="parada ${p.status === 'entregue' ? 'entregue' : ''}">
+        <div class="bolinha">${i + 1}</div>
+        <div class="item ${p.status === 'entregue' ? 'entregue' : ''}">
+          ${trecho}
+          ${htmlPedido(p, `
+            <div class="acoes">
+              ${p.status === 'entregue'
+                ? `<button type="button" class="btn pequeno" data-acao="entregue" data-id="${esc(p.id)}">Desfazer</button>`
+                : `${navegar}
+                   <button type="button" class="btn pequeno ok" data-acao="entregue" data-id="${esc(p.id)}">Entregue</button>`}
+            </div>`)}
+        </div>
+      </li>`);
+  });
+  const ultimo = t[r.ordem.length];
+  itens.push(`
+    <li class="parada base">
+      <div class="bolinha">S</div>
+      <div class="item">
+        ${ultimo ? `<p class="trecho">${km(ultimo.distanciaM)} · ${duracao(ultimo.duracaoMs)} de volta</p>` : ''}
+        <span class="item-nome">Volta</span><p class="item-end">${esc(r.destinoTexto)}</p>
+      </div>
+    </li>`);
+  lista.innerHTML = itens.join('');
+}
+
+// ================= 6. RELATÓRIO, PDF E HISTÓRICO =================
+
+function resumoDe(pedidos) {
+  const feitos = pedidos.filter((p) => p.status === 'entregue');
+  return {
+    total: pedidos.length,
+    entregues: feitos.length,
+    pendentes: pedidos.length - feitos.length,
+    valorEntregue: feitos.reduce((s, p) => s + p.valor, 0),
+    itensEntregues: feitos.reduce((s, p) => s + p.quantidade, 0)
+  };
+}
+
+// Soma, por produto, o que foi entregue (ex.: Botijão 13 kg: 15 un., R$ 1.650,00).
+function produtosEntregues(pedidos) {
+  const mapa = new Map();
+  pedidos.filter((p) => p.status === 'entregue').forEach((p) => p.itens.forEach((i) => {
+    const chave = i.produto.trim().toLowerCase();
+    const atual = mapa.get(chave) || { produto: i.produto, quantidade: 0, valor: 0 };
+    atual.quantidade += i.quantidade;
+    atual.valor = centavos(atual.valor + i.quantidade * i.preco);
+    mapa.set(chave, atual);
+  }));
+  return [...mapa.values()].sort((a, b) => b.quantidade - a.quantidade || a.produto.localeCompare(b.produto, 'pt-BR'));
+}
+
+// ---- Combustível ----
+/*
+  O gasto com combustível é calculado só na hora de gerar o PDF e aparece
+  apenas no relatório (nenhuma tela do app mostra esse valor).
+  Para mudar o carro, o preço da gasolina ou o consumo, altere os números abaixo.
+*/
+const COMBUSTIVEL = {
+  veiculo: 'Ford Ka 1.0 Flex (manual)',
+  precoLitro: 6.99,               // R$ por litro de gasolina
+  consumoKmL: (13.0 + 13.5) / 2   // média de 13,0 a 13,5 km/l na cidade = 13,25 km/l
+};
+
+// Distância por ruas de um trajeto (pontos em sequência), em metros.
+// Usa o OSRM; sem resposta, estima em linha reta (+30%, porque ruas não são retas).
+async function distanciaDoTrajeto(pontos) {
+  const coords = pontos.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
+  for (const servidor of SERVIDORES_ROTA) {
+    try {
+      const resp = await fetch(`${servidor}/route/v1/driving/${coords}?overview=false`);
+      const dados = await resp.json();
+      if (resp.ok && dados.code === 'Ok' && dados.routes && dados.routes.length) {
+        return { metros: dados.routes[0].distance, estimada: false };
+      }
+    } catch (e) { /* tenta o próximo servidor */ }
+  }
+  let metros = 0;
+  for (let k = 1; k < pontos.length; k++) metros += distanciaReta(pontos[k - 1], pontos[k]) * 1.3;
+  return { metros, estimada: true };
+}
+
+// Trajeto real do dia: sai de casa, passa pelas entregas na ordem em que
+// foram marcadas como feitas e volta para casa.
+async function calcularCombustivel(dia) {
+  const base = dia.baseLat != null
+    ? { lat: dia.baseLat, lng: dia.baseLng }
+    : (estado.config.baseLat != null ? { lat: estado.config.baseLat, lng: estado.config.baseLng } : null);
+  const feitos = dia.pedidos
+    .filter((p) => p.status === 'entregue' && p.lat != null)
+    .sort((a, b) => String(a.entregueEm).localeCompare(String(b.entregueEm)));
+  if (!base || !feitos.length) return null;
+
+  let distancia;
+  const r = dia.rota;
+  const mesmaSequencia = r && r.origemPos && distanciaReta(r.origemPos, base) < 30 &&
+    r.ordem.length === feitos.length && r.ordem.every((id, i) => feitos[i].id === id);
+  if (mesmaSequencia) {
+    // Fez exatamente a rota calculada (ida e volta): reaproveita a distância dela.
+    distancia = { metros: r.distanciaM, estimada: !!r.aproximada };
+  } else {
+    distancia = await distanciaDoTrajeto([base, ...feitos.map((p) => ({ lat: p.lat, lng: p.lng })), base]);
+  }
+  const litros = distancia.metros / 1000 / COMBUSTIVEL.consumoKmL;
+  return {
+    distanciaM: distancia.metros,
+    estimada: distancia.estimada,
+    precoLitro: COMBUSTIVEL.precoLitro,
+    consumoKmL: COMBUSTIVEL.consumoKmL,
+    valor: centavos(litros * COMBUSTIVEL.precoLitro)
+  };
+}
+
+function diaAtual() {
+  return {
+    data: hojeISO(),
+    base: estado.config.base,
+    baseLat: estado.config.baseLat,
+    baseLng: estado.config.baseLng,
+    pedidos: JSON.parse(JSON.stringify(estado.pedidos)),
+    rota: estado.rota ? JSON.parse(JSON.stringify(estado.rota)) : null
+  };
+}
+
+function renderizarRelatorio() {
+  const s = resumoDe(estado.pedidos);
+  $('#rel-resumo').innerHTML = `
+    <div class="numero"><b>${s.entregues} de ${s.total}</b><span>pedidos entregues</span></div>
+    <div class="numero"><b>${dinheiro(s.valorEntregue)}</b><span>valor entregue</span></div>
+    <div class="numero"><b>${s.itensEntregues}</b><span>itens entregues</span></div>
+    <div class="numero"><b>${estado.rota ? km(estado.rota.distanciaM) : '—'}</b><span>rota planejada</span></div>`;
+
+  const prods = produtosEntregues(estado.pedidos);
+  $('#rel-produtos').innerHTML = prods.length
+    ? prods.map((x) => `<li><span>${x.quantidade}× ${esc(x.produto)}</span><b>${dinheiro(x.valor)}</b></li>`).join('')
+    : '<li class="sub">Nenhuma entrega marcada ainda.</li>';
+
+  const lista = $('#lista-historico');
+  if (!estado.historico.length) {
+    lista.innerHTML = '<li class="vazio">Os dias finalizados aparecem aqui, com o PDF para baixar de novo.</li>';
+    return;
+  }
+  lista.innerHTML = estado.historico.map((h) => {
+    const r = resumoDe(h.pedidos);
+    return `
+      <li class="item">
+        <div class="item-topo">
+          <span class="item-nome">${esc(dataCurta(h.data))}</span>
+          <span class="item-valor">${dinheiro(r.valorEntregue)}</span>
+        </div>
+        <p class="item-desc">${r.entregues} ${r.entregues === 1 ? 'entrega' : 'entregas'} · ${r.itensEntregues} itens${h.rota ? ' · ' + km(h.rota.distanciaM) : ''}</p>
+        <div class="item-acoes">
+          <button type="button" class="btn-texto" data-acao="pdf-historico" data-id="${esc(h.id)}">Baixar PDF</button>
+          <button type="button" class="btn-texto" data-acao="excluir-historico" data-id="${esc(h.id)}">Excluir</button>
+        </div>
+      </li>`;
+  }).join('');
+}
+
+// Carrega a biblioteca de PDF só quando precisa (deixa o app abrir mais rápido).
+let promessaPdfLib = null;
+function carregarPdfLib() {
+  if (window.PDFLib) return Promise.resolve(window.PDFLib);
+  if (!promessaPdfLib) {
+    promessaPdfLib = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'lib/pdf-lib.min.js';
+      s.onload = () => resolve(window.PDFLib);
+      s.onerror = () => { promessaPdfLib = null; reject(new Error('Não consegui carregar o gerador de PDF.')); };
+      document.head.appendChild(s);
+    });
+  }
+  return promessaPdfLib;
+}
+
+// As fontes padrão do PDF só aceitam letras do português/latim. Troca o resto.
+function textoPdf(s) {
+  return String(s ?? '')
+    .replace(/[  ]/g, ' ')
+    .replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
+    .replace(/[–—]/g, '-').replace(/…/g, '...')
+    .replace(/\s+/g, ' ')
+    .replace(/[^\x20-\x7E\xA1-\xFF]/g, '?')
+    .trim();
+}
+
+async function gerarPdf(dia) {
+  const { PDFDocument, StandardFonts, rgb } = await carregarPdfLib();
+  // Dias finalizados já guardam o cálculo (com o preço daquele dia); senão, calcula agora.
+  const combustivel = dia.combustivel !== undefined ? dia.combustivel : await calcularCombustivel(dia);
+  const doc = await PDFDocument.create();
+  doc.setTitle(`Relatório de entregas ${dataCurta(dia.data)}`);
+  const fonte = await doc.embedFont(StandardFonts.Helvetica);
+  const negrito = await doc.embedFont(StandardFonts.HelveticaBold);
+
+  const L = 595.28, A = 841.89, M = 40; // tamanho A4 e margem, em pontos
+  const larguraUtil = L - 2 * M;
+  const cinza = rgb(0.38, 0.4, 0.44), tinta = rgb(0.11, 0.13, 0.15), laranja = rgb(0.91, 0.35, 0.05), linhaCor = rgb(0.86, 0.87, 0.89);
+  let pagina, y;
+
+  const novaPagina = () => { pagina = doc.addPage([L, A]); y = A - M; };
+  const escrever = (txt, x, yy, { tam = 10, f = fonte, cor = tinta } = {}) =>
+    pagina.drawText(textoPdf(txt), { x, y: yy, size: tam, font: f, color: cor });
+
+  // Quebra um texto em linhas que cabem na largura informada.
+  function quebrar(txt, f, tam, largura) {
+    const palavras = textoPdf(txt).split(' ');
+    const linhas = [];
+    let atual = '';
+    palavras.forEach((p) => {
+      const teste = atual ? atual + ' ' + p : p;
+      if (f.widthOfTextAtSize(teste, tam) <= largura) { atual = teste; return; }
+      if (atual) linhas.push(atual);
+      // palavra maior que a coluna: corta em pedaços
+      let resto = p;
+      while (f.widthOfTextAtSize(resto, tam) > largura && resto.length > 1) {
+        let n = resto.length - 1;
+        while (n > 1 && f.widthOfTextAtSize(resto.slice(0, n), tam) > largura) n--;
+        linhas.push(resto.slice(0, n));
+        resto = resto.slice(n);
+      }
+      atual = resto;
+    });
+    if (atual) linhas.push(atual);
+    return linhas.length ? linhas : [''];
+  }
+
+  const garantirEspaco = (altura) => { if (y - altura < M + 20) novaPagina(); };
+
+  function titulo(txt) {
+    garantirEspaco(40);
+    y -= 14;
+    escrever(txt, M, y, { tam: 13, f: negrito });
+    y -= 10;
+  }
+
+  // Tabela simples: colunas = [{titulo, largura, alinhar:'dir'?}], linhas = [[...textos]]
+  function tabela(colunas, linhas, rodape) {
+    const tam = 9, alturaLinha = 11, pad = 4;
+    const cabecalho = () => {
+      garantirEspaco(24);
+      pagina.drawRectangle({ x: M, y: y - 16, width: larguraUtil, height: 18, color: rgb(0.95, 0.95, 0.96) });
+      let x = M;
+      colunas.forEach((c) => {
+        const w = negrito.widthOfTextAtSize(textoPdf(c.titulo), tam);
+        escrever(c.titulo, c.alinhar === 'dir' ? x + c.largura - pad - w : x + pad, y - 11, { tam, f: negrito, cor: cinza });
+        x += c.largura;
+      });
+      y -= 18;
+    };
+    cabecalho();
+    const todas = rodape ? [...linhas, rodape] : linhas;
+    todas.forEach((linha, li) => {
+      const ehRodape = rodape && li === todas.length - 1;
+      const f = ehRodape ? negrito : fonte;
+      // Uma célula pode ser um texto ou uma lista de textos (cada um começa numa linha nova).
+      const celulas = linha.map((txt, i) => [].concat(txt).flatMap((t) => quebrar(t, f, tam, colunas[i].largura - 2 * pad)));
+      const altura = Math.max(...celulas.map((c) => c.length)) * alturaLinha + 2 * pad;
+      if (y - altura < M + 20) { novaPagina(); cabecalho(); }
+      let x = M;
+      celulas.forEach((linhasCel, i) => {
+        const c = colunas[i];
+        linhasCel.forEach((t, k) => {
+          const yy = y - pad - 8 - k * alturaLinha;
+          const w = f.widthOfTextAtSize(t, tam);
+          escrever(t, c.alinhar === 'dir' ? x + c.largura - pad - w : x + pad, yy, { tam, f });
+        });
+        x += c.largura;
+      });
+      y -= altura;
+      pagina.drawLine({ start: { x: M, y }, end: { x: M + larguraUtil, y }, thickness: ehRodape ? 1 : 0.5, color: linhaCor });
+    });
+  }
+
+  // ---- Cabeçalho ----
+  novaPagina();
+  pagina.drawRectangle({ x: 0, y: A - 6, width: L, height: 6, color: laranja });
+  escrever('Relatório de entregas', M, y - 18, { tam: 20, f: negrito });
+  y -= 36;
+  escrever(dataLonga(dia.data), M, y, { tam: 11, cor: cinza });
+  y -= 14;
+  if (dia.base) { escrever('Ponto de saída: ' + dia.base, M, y, { tam: 9.5, cor: cinza }); y -= 12; }
+
+  // ---- Quadro de resumo ----
+  const s = resumoDe(dia.pedidos);
+  const caixas = [
+    [`${s.entregues} de ${s.total}`, 'pedidos entregues'],
+    [dinheiro(s.valorEntregue), 'valor entregue'],
+    [String(s.itensEntregues), 'itens entregues'],
+    [dia.rota ? km(dia.rota.distanciaM) : '-', dia.rota ? 'rota planejada (' + duracao(dia.rota.duracaoMs) + ')' : 'rota planejada']
+  ];
+  y -= 12;
+  const lc = larguraUtil / 4;
+  caixas.forEach(([v, rot], i) => {
+    const x = M + i * lc;
+    pagina.drawRectangle({ x: x + 2, y: y - 44, width: lc - 4, height: 46, color: rgb(0.96, 0.96, 0.97) });
+    escrever(v, x + 10, y - 20, { tam: 14, f: negrito });
+    escrever(rot, x + 10, y - 35, { tam: 8, cor: cinza });
+  });
+  y -= 56;
+
+  // ---- Gasto estimado com combustível (só aparece aqui, no PDF) ----
+  if (combustivel) {
+    pagina.drawRectangle({ x: M + 2, y: y - 30, width: larguraUtil - 4, height: 32, color: rgb(1, 0.945, 0.902) });
+    escrever('Gasto estimado com combustível', M + 12, y - 19, { tam: 11, f: negrito });
+    const valorTxt = dinheiro(combustivel.valor);
+    escrever(valorTxt, M + larguraUtil - 12 - negrito.widthOfTextAtSize(textoPdf(valorTxt), 14), y - 20, { tam: 14, f: negrito, cor: laranja });
+    y -= 42;
+  }
+
+  const colunas = [
+    { titulo: '#', largura: 20 },
+    { titulo: 'Hora', largura: 34 },
+    { titulo: 'Cliente', largura: 82 },
+    { titulo: 'Endereço', largura: 128 },
+    { titulo: 'Produtos', largura: 165 },
+    { titulo: 'Itens', largura: 26, alinhar: 'dir' },
+    { titulo: 'Total', largura: 60, alinhar: 'dir' }
+  ];
+  // Cada produto numa linha: "2x Botijão 13 kg (R$ 110,00 cada)" e a observação no fim.
+  const celulaProdutos = (p) => [
+    ...p.itens.map((i) => `${i.quantidade}x ${i.produto} (${dinheiro(i.preco)} cada)`),
+    ...(p.obs ? ['Obs.: ' + p.obs] : [])
+  ];
+
+  // ---- Entregas feitas (na ordem real em que aconteceram) ----
+  const feitos = dia.pedidos.filter((p) => p.status === 'entregue')
+    .sort((a, b) => String(a.entregueEm).localeCompare(String(b.entregueEm)));
+  titulo('Entregas realizadas (na ordem em que foram feitas)');
+  if (feitos.length) {
+    tabela(colunas,
+      feitos.map((p, i) => [String(i + 1), hora(p.entregueEm), p.cliente, p.endereco, celulaProdutos(p), String(p.quantidade), dinheiro(p.valor)]),
+      ['', '', 'Total', '', '', String(s.itensEntregues), dinheiro(s.valorEntregue)]);
+  } else {
+    y -= 6; escrever('Nenhuma entrega registrada.', M, y, { cor: cinza }); y -= 10;
+  }
+
+  // ---- Produtos entregues (somados) ----
+  const prods = produtosEntregues(dia.pedidos);
+  if (prods.length) {
+    titulo('Produtos entregues no dia');
+    tabela([
+      { titulo: 'Produto', largura: 355 },
+      { titulo: 'Quantidade', largura: 70, alinhar: 'dir' },
+      { titulo: 'Valor', largura: 90, alinhar: 'dir' }
+    ], prods.map((x) => [x.produto, String(x.quantidade), dinheiro(x.valor)]),
+    ['Total', String(s.itensEntregues), dinheiro(s.valorEntregue)]);
+  }
+
+  // ---- Pendentes ----
+  const naoFeitos = dia.pedidos.filter((p) => p.status !== 'entregue');
+  if (naoFeitos.length) {
+    titulo('Pedidos não entregues');
+    tabela(colunas.map((c) => (c.titulo === 'Hora' ? { ...c, titulo: '' } : c)),
+      naoFeitos.map((p, i) => [String(i + 1), '', p.cliente, p.endereco, celulaProdutos(p), String(p.quantidade), dinheiro(p.valor)]),
+      ['', '', 'Total', '', '', String(naoFeitos.reduce((t, p) => t + p.quantidade, 0)), dinheiro(naoFeitos.reduce((t, p) => t + p.valor, 0))]);
+  }
+
+  // ---- Rota planejada ----
+  if (dia.rota) {
+    const r = dia.rota;
+    const porId = Object.fromEntries(dia.pedidos.map((p) => [p.id, p]));
+    titulo('Rota planejada pelo app');
+    y -= 4;
+    escrever(`Calculada às ${hora(r.calculadaEm)} · ${km(r.distanciaM)} · ${duracao(r.duracaoMs)} dirigindo` + (r.aproximada ? ' (estimativa em linha reta)' : ''), M, y, { tam: 9, cor: cinza });
+    y -= 6;
+    const linhasRota = [['S', 'Saída', r.origemTexto || '', '']];
+    r.ordem.forEach((id, i) => {
+      const p = porId[id];
+      const t = (r.trechos || [])[i];
+      if (p) linhasRota.push([String(i + 1), p.cliente, p.endereco, t ? `${km(t.distanciaM)} · ${duracao(t.duracaoMs)}` : '']);
+    });
+    const tv = (r.trechos || [])[r.ordem.length];
+    linhasRota.push(['S', 'Volta', r.destinoTexto || '', tv ? `${km(tv.distanciaM)} · ${duracao(tv.duracaoMs)}` : '']);
+    tabela([
+      { titulo: 'Ordem', largura: 40 },
+      { titulo: 'Parada', largura: 120 },
+      { titulo: 'Endereço', largura: 245 },
+      { titulo: 'Trecho', largura: 110, alinhar: 'dir' }
+    ], linhasRota);
+  }
+
+  // ---- Rodapé com número das páginas ----
+  const paginas = doc.getPages();
+  const geradoEm = new Date().toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+  paginas.forEach((pg, i) => {
+    pg.drawText(textoPdf(`Entregas do Dia · gerado em ${geradoEm}`), { x: M, y: 22, size: 8, font: fonte, color: cinza });
+    const t = `Página ${i + 1} de ${paginas.length}`;
+    pg.drawText(textoPdf(t), { x: L - M - fonte.widthOfTextAtSize(textoPdf(t), 8), y: 22, size: 8, font: fonte, color: cinza });
+  });
+
+  const bytes = await doc.save();
+  return new Blob([bytes], { type: 'application/pdf' });
+}
+
+async function baixarPdf(dia) {
+  try {
+    const blob = await gerarPdf(dia);
+    baixarArquivo(blob, `entregas-${dia.data}.pdf`);
+    return true;
+  } catch (e) {
+    console.error(e);
+    avisar('Não consegui gerar o PDF: ' + (e.message || e), 'erro');
+    return false;
+  }
+}
+
+$('#btn-pdf').addEventListener('click', async () => {
+  if (!estado.pedidos.length) { avisar('Não há pedidos no dia para o relatório.', 'erro'); return; }
+  if (await baixarPdf(diaAtual())) avisar('PDF gerado.', 'ok');
+});
+
+$('#btn-finalizar').addEventListener('click', async () => {
+  const s = resumoDe(estado.pedidos);
+  if (!s.entregues) { avisar('Nenhuma entrega marcada como feita ainda.', 'erro'); return; }
+  const msg = `Finalizar o dia com ${s.entregues} ${s.entregues === 1 ? 'entrega' : 'entregas'} (${dinheiro(s.valorEntregue)})?` +
+    (s.pendentes ? `\n\n${s.pendentes} pedido(s) não entregue(s) continuam na lista para amanhã.` : '');
+  if (!confirm(msg)) return;
+
+  const dia = diaAtual();
+  // Calcula o combustível uma vez e guarda junto com o dia (o PDF do histórico usa este valor).
+  try { dia.combustivel = await calcularCombustivel(dia); } catch (e) { dia.combustivel = null; }
+  const registro = Object.assign({ id: novoId(), finalizadoEm: new Date().toISOString() }, dia);
+  estado.historico.unshift(registro);
+  estado.pedidos = estado.pedidos.filter((p) => p.status !== 'entregue');
+  estado.rota = null;
+  salvarHistorico();
+  salvarPedidos();
+  salvarRota();
+  limparMapa();
+  renderizarTudo();
+  await baixarPdf(dia);
+  avisar('Dia finalizado e relatório salvo no histórico.', 'ok');
+});
+
+function pdfDoHistorico(id) {
+  const h = estado.historico.find((x) => x.id === id);
+  if (h) baixarPdf(h);
+}
+
+function excluirHistorico(id) {
+  const h = estado.historico.find((x) => x.id === id);
+  if (!h || !confirm(`Excluir o relatório de ${dataCurta(h.data)}? Isso não pode ser desfeito.`)) return;
+  estado.historico = estado.historico.filter((x) => x.id !== id);
+  salvarHistorico();
+  renderizarRelatorio();
+}
+
+// ================= 7. AJUSTES E BACKUP =================
+
+const formConfig = $('#form-config');
+
+// Local do ponto de saída escolhido na tela (ainda não salvo).
+let baseLocal = null;
+const seletorBase = criarSeletorEndereco('c-base', (pos) => { baseLocal = pos; });
+
+function preencherAjustes() {
+  $('#c-base').value = estado.config.base;
+  baseLocal = null;
+  seletorBase.limpar();
+  if (estado.config.baseLat != null) {
+    seletorBase.mostrar({ lat: estado.config.baseLat, lng: estado.config.baseLng }, 'Ponto de saída salvo. Arraste o pino se precisar ajustar.');
+  }
+}
+
+$('#btn-base-gps').addEventListener('click', async () => {
+  try {
+    const pos = await posicaoAtual();
+    if (!$('#c-base').value.trim()) $('#c-base').value = 'Minha casa';
+    seletorBase.mostrar(pos, 'Localização atual capturada. Toque em Salvar configurações.');
+  } catch (e) {
+    avisar(e.message, 'erro');
+  }
+});
+
+formConfig.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const base = $('#c-base').value.trim();
+  let pos = baseLocal;
+  if (!pos && base) {
+    try { pos = await seletorBase.buscarPrimeiro(); } catch (err) { /* tratado abaixo */ }
+  }
+  if (!pos) {
+    avisar('Localize o ponto de saída: toque em Localizar, use sua localização ou marque no mapa.', 'erro');
+    return;
+  }
+  const mudou = pos.lat !== estado.config.baseLat || pos.lng !== estado.config.baseLng;
+  estado.config.base = base || 'Ponto de saída';
+  estado.config.baseLat = pos.lat;
+  estado.config.baseLng = pos.lng;
+  salvarConfig();
+  if (mudou && estado.rota) { estado.rota.alterada = true; salvarRota(); renderizarRota(); }
+  avisar('Configurações salvas.', 'ok');
+});
+
+$('#btn-exportar').addEventListener('click', () => {
+  const dados = {
+    app: 'entregas-do-dia', versao: 2, exportadoEm: new Date().toISOString(),
+    pedidos: estado.pedidos, rota: estado.rota, historico: estado.historico, config: estado.config
+  };
+  baixarArquivo(new Blob([JSON.stringify(dados, null, 2)], { type: 'application/json' }), `backup-entregas-${hojeISO()}.json`);
+});
+
+$('#arquivo-importar').addEventListener('change', async (e) => {
+  const arquivo = e.target.files[0];
+  e.target.value = '';
+  if (!arquivo) return;
+  try {
+    const dados = JSON.parse(await arquivo.text());
+    if (dados.app !== 'entregas-do-dia' || !Array.isArray(dados.pedidos)) throw new Error('Arquivo não reconhecido.');
+    if (!confirm('Substituir os dados deste aparelho pelos do backup?')) return;
+    estado.pedidos = dados.pedidos.map(normalizarPedido);
+    estado.rota = dados.rota || null;
+    estado.historico = (Array.isArray(dados.historico) ? dados.historico : [])
+      .map((h) => Object.assign(h, { pedidos: (h.pedidos || []).map(normalizarPedido) }));
+    const c = dados.config || {};
+    estado.config = { base: c.base || '', baseLat: c.baseLat ?? null, baseLng: c.baseLng ?? null };
+    salvarPedidos(); salvarRota(); salvarHistorico(); salvarConfig();
+    preencherAjustes();
+    limparMapa();
+    renderizarTudo();
+    avisar('Backup importado.', 'ok');
+  } catch (err) {
+    avisar('Não consegui importar: ' + err.message, 'erro');
+  }
+});
+
+// ================= 8. ABAS E INICIALIZAÇÃO =================
+
+function mostrarAba(nome) {
+  document.querySelectorAll('.aba').forEach((s) => s.classList.toggle('ativa', s.id === 'aba-' + nome));
+  document.querySelectorAll('.tab').forEach((t) => {
+    const ativa = t.dataset.aba === nome;
+    t.classList.toggle('ativa', ativa);
+    t.setAttribute('aria-selected', String(ativa));
+  });
+  window.scrollTo(0, 0);
+  reajustarMapas();
+  if (nome === 'rota' && estado.rota) desenharRotaNoMapa();
+}
+document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => mostrarAba(t.dataset.aba)));
+
+function renderizarTopo() {
+  const d = dataLonga(hojeISO());
+  $('#data-hoje').textContent = d.charAt(0).toUpperCase() + d.slice(1);
+  const pend = pendentes();
+  $('#resumo-topo').innerHTML = pend.length
+    ? `<b>${pend.length}</b> a entregar · <b>${dinheiro(pend.reduce((s, p) => s + p.valor, 0))}</b>`
+    : (estado.pedidos.length ? 'Tudo entregue!' : '');
+}
+
+function renderizarTudo() {
+  renderizarTopo();
+  renderizarCatalogo();
+  renderizarPedidos();
+  renderizarRota();
+  renderizarRelatorio();
+}
+
+adicionarLinhaItem();
+renderizarTudo();
+if (estado.config.baseLat == null) mostrarAba('ajustes');
+preencherAjustes();
+
+// Permite instalar o app e abrir sem internet (só funciona em https ou localhost).
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
+}

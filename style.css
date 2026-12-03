@@ -76,7 +76,7 @@ main { max-width: 760px; margin: 0 auto; padding: 16px max(3vw, 12px) 0; }
 .aba.ativa { display: block; }
 .abas {
   position: fixed; inset: auto 0 0 0; z-index: 10;
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
   background: var(--cartao);
   border-top: 1px solid var(--linha);
   padding-bottom: env(safe-area-inset-bottom);
@@ -287,7 +287,27 @@ input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--
 @media (max-width: 420px) {
   .linha { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .acoes .btn { flex: 1 1 100%; }
-  .parada .acoes .btn { flex: 1 1 0; }
+  .parada .acoes .btn, .item-cliente .acoes .btn { flex: 1 1 0; }
   .topo h1 { font-size: 19px; }
 }
 .tabela-produtos td { color: var(--tinta); }
+
+/* ---------- Agenda de clientes ---------- */
+.codigo {
+  display: inline-block; padding: 1px 7px; border-radius: 6px;
+  background: color-mix(in srgb, var(--acento) 15%, transparent); color: var(--acento-escuro);
+  font-weight: 800; font-size: .92em; letter-spacing: .02em; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.vinculo {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  padding: 8px 12px; border-radius: 10px; border: 1.5px solid color-mix(in srgb, var(--acento) 45%, transparent);
+  background: color-mix(in srgb, var(--acento) 7%, transparent);
+}
+.check { display: flex; gap: 10px; align-items: flex-start; font-size: 14.5px; cursor: pointer; }
+.check input { width: 20px; height: 20px; min-height: 0; margin: 2px 0 0; accent-color: var(--acento); flex: none; }
+.resultados .codigo { margin-right: 6px; }
+.resultados small { display: block; color: var(--suave); font-size: 13px; }
+.item-cliente .item-topo { align-items: center; justify-content: flex-start; gap: 10px; }
+.item-cliente .codigo { font-size: 15px; padding: 3px 9px; }
+.ultimo { margin: 2px 0 0; font-size: 13.5px; color: var(--suave); }
+.ficha a { color: inherit; text-decoration-color: var(--acento); text-underline-offset: 3px; }
