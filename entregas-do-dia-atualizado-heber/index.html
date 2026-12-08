@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1d2125">
+  <meta name="description" content="Cadastro de pedidos, rota de entregas otimizada e relatório do dia.">
+  <title>Entregas do Dia</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <header class="topo">
+    <div class="marca">
+      <svg class="logo" viewBox="0 0 48 48" aria-hidden="true">
+        <rect width="48" height="48" rx="12" fill="var(--acento)"/>
+        <path d="M12 34c6 0 6-10 12-10s6-10 12-10" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="1 6"/>
+        <circle cx="12" cy="34" r="4" fill="#fff"/>
+        <circle cx="36" cy="14" r="4" fill="#fff"/>
+      </svg>
+      <div>
+        <h1>Entregas do Dia</h1>
+        <p id="data-hoje" class="sub"></p>
+      </div>
+    </div>
+    <p id="resumo-topo" class="resumo-topo"></p>
+  </header>
+
+  <main>
+    <!-- ============ ABA 1: PEDIDOS ============ -->
+    <section id="aba-pedidos" class="aba ativa" aria-labelledby="tab-pedidos">
+      <form id="form-pedido" class="cartao" novalidate>
+        <h2 id="titulo-form">Novo pedido</h2>
+
+        <div class="campo">
+          <label for="f-busca-cliente">Cliente da agenda (código ou nome)</label>
+          <input id="f-busca-cliente" autocomplete="off" inputmode="search" placeholder="Ex.: 304 ou Maria">
+          <ul id="f-sugestoes" class="resultados"></ul>
+          <div id="f-vinculo" class="vinculo" hidden>
+            <span>Cliente <span id="f-vinculo-codigo" class="codigo"></span> <b id="f-vinculo-nome"></b></span>
+            <button type="button" id="f-desvincular" class="btn-texto">Trocar</button>
+          </div>
+        </div>
+
+        <label class="campo">
+          <span>Nome do cliente</span>
+          <input id="f-cliente" autocomplete="off" required>
+        </label>
+
+        <div class="campo">
+          <label for="f-endereco">Endereço de entrega</label>
+          <div class="busca">
+            <input id="f-endereco" autocomplete="off" placeholder="Rua, número, bairro, cidade" required>
+            <button type="button" id="f-endereco-buscar" class="btn">Localizar</button>
+          </div>
+          <small id="f-endereco-dica" class="dica"></small>
+          <ul id="f-endereco-resultados" class="resultados"></ul>
+          <div id="f-endereco-mapa" class="mini-mapa" hidden></div>
+          <button type="button" id="f-endereco-manual" class="btn-texto">Não achou? Marcar o local no mapa</button>
+        </div>
+
+        <fieldset class="produtos">
+          <legend>Produtos</legend>
+          <div class="produtos-cab" aria-hidden="true">
+            <span>Produto</span><span>Qtd</span><span>Preço un. (R$)</span><span></span>
+          </div>
+          <div id="f-itens" class="itens"></div>
+          <button type="button" id="btn-add-item" class="btn pequeno">+ Adicionar produto</button>
+          <p class="total-pedido">Total do pedido: <b id="f-total">R$ 0,00</b></p>
+        </fieldset>
+        <!-- Lista de produtos já usados: aparece como sugestão ao digitar -->
+        <datalist id="catalogo-produtos"></datalist>
+
+        <label class="campo">
+          <span>Observação (opcional)</span>
+          <textarea id="f-obs" rows="2" placeholder="Ex.: entregar na portaria, troco para R$ 100"></textarea>
+        </label>
+
+        <label id="f-agenda-caixa" class="check">
+          <input type="checkbox" id="f-salvar-agenda" checked>
+          <span>Salvar este cliente na agenda (ele ganha um código)</span>
+        </label>
+
+        <p id="erro-form" class="erro-form" role="alert"></p>
+
+        <div class="acoes">
+          <button type="submit" id="btn-salvar" class="btn primario">Adicionar pedido</button>
+          <button type="button" id="btn-cancelar" class="btn" hidden>Cancelar edição</button>
+        </div>
+      </form>
+
+      <div class="lista-cabecalho">
+        <h2>Pedidos do dia</h2>
+        <span id="contagem" class="sub"></span>
+      </div>
+      <ul id="lista-pedidos" class="lista"></ul>
+    </section>
+
+    <!-- ============ ABA CLIENTES ============ -->
+    <section id="aba-clientes" class="aba" aria-labelledby="tab-clientes">
+      <div class="cartao">
+        <h2>Encontrar cliente</h2>
+        <input id="k-busca" autocomplete="off" inputmode="search" placeholder="Código (ex.: 304) ou nome" aria-label="Buscar cliente por código ou nome">
+        <div class="acoes">
+          <button type="button" id="btn-novo-cliente" class="btn primario">+ Novo cliente</button>
+          <button type="button" id="btn-pdf-clientes" class="btn">Lista de clientes em PDF</button>
+        </div>
+      </div>
+
+      <form id="form-cliente" class="cartao" novalidate hidden>
+        <h2 id="k-titulo">Novo cliente</h2>
+        <p class="sub">Código: <span id="k-codigo" class="codigo"></span></p>
+
+        <label class="campo">
+          <span>Nome</span>
+          <input id="k-nome" autocomplete="off">
+        </label>
+
+        <div class="campo">
+          <label for="k-endereco">Endereço</label>
+          <div class="busca">
+            <input id="k-endereco" autocomplete="off" placeholder="Rua, número, bairro, cidade">
+            <button type="button" id="k-endereco-buscar" class="btn">Localizar</button>
+          </div>
+          <small id="k-endereco-dica" class="dica"></small>
+          <ul id="k-endereco-resultados" class="resultados"></ul>
+          <div id="k-endereco-mapa" class="mini-mapa" hidden></div>
+          <button type="button" id="k-endereco-manual" class="btn-texto">Não achou? Marcar o local no mapa</button>
+        </div>
+
+        <label class="campo">
+          <span>Telefone (opcional)</span>
+          <input id="k-telefone" type="tel" inputmode="tel" autocomplete="off" placeholder="(85) 99999-0000">
+        </label>
+        <label class="campo">
+          <span>Ponto de referência (opcional)</span>
+          <input id="k-referencia" autocomplete="off" placeholder="Ex.: casa azul, ao lado da padaria">
+        </label>
+
+        <p id="k-erro" class="erro-form" role="alert"></p>
+        <div class="acoes">
+          <button type="submit" id="k-salvar" class="btn primario">Salvar cliente</button>
+          <button type="button" id="k-cancelar" class="btn">Cancelar</button>
+        </div>
+      </form>
+
+      <div class="lista-cabecalho">
+        <h2>Clientes</h2>
+        <span id="k-contagem" class="sub"></span>
+      </div>
+      <ul id="lista-clientes" class="lista"></ul>
+    </section>
+
+    <!-- ============ ABA 2: ROTA ============ -->
+    <section id="aba-rota" class="aba" aria-labelledby="tab-rota">
+      <div class="cartao">
+        <div id="rota-numeros" class="numeros"></div>
+        <div id="rota-opcoes" class="opcoes"></div>
+        <p id="rota-economia" class="dica ok"></p>
+        <div id="rota-aviso" class="aviso" hidden></div>
+        <p class="dica">Distâncias e tempos medidos pelas ruas (OpenStreetMap + OSRM). O tempo usa a velocidade típica de cada rua, sem trânsito em tempo real.</p>
+        <div class="acoes">
+          <button type="button" id="btn-calcular" class="btn primario">Calcular melhor rota</button>
+          <button type="button" id="btn-recalcular-gps" class="btn">Recalcular a partir de onde estou</button>
+        </div>
+      </div>
+
+      <div id="mapa" class="mapa">
+        <p class="mapa-vazio">O mapa aparece aqui depois que você calcular a rota.</p>
+      </div>
+
+      <a id="link-rota-completa" class="btn largo" target="_blank" rel="noopener" hidden>Abrir rota completa no Google Maps</a>
+      <ol id="lista-rota" class="paradas"></ol>
+    </section>
+
+    <!-- ============ ABA 3: RELATÓRIO ============ -->
+    <section id="aba-relatorio" class="aba" aria-labelledby="tab-relatorio">
+      <div class="cartao">
+        <h2>Resumo do dia</h2>
+        <div id="rel-resumo" class="numeros"></div>
+        <h3 class="sub">Produtos entregues hoje</h3>
+        <ul id="rel-produtos" class="resumo-produtos"></ul>
+        <div class="acoes">
+          <button type="button" id="btn-pdf" class="btn">Gerar PDF agora</button>
+          <button type="button" id="btn-finalizar" class="btn primario">Finalizar dia e salvar relatório</button>
+        </div>
+        <p class="dica">Ao finalizar, as entregas feitas vão para o histórico (com o PDF) e os pedidos não entregues continuam na lista para o próximo dia.</p>
+      </div>
+
+      <div class="lista-cabecalho">
+        <h2>Dias anteriores</h2>
+      </div>
+      <ul id="lista-historico" class="lista"></ul>
+    </section>
+
+    <!-- ============ ABA 4: AJUSTES ============ -->
+    <section id="aba-ajustes" class="aba" aria-labelledby="tab-ajustes">
+      <form id="form-config" class="cartao" novalidate>
+        <h2>Configurações</h2>
+
+        <div class="campo">
+          <label for="c-base">Ponto de saída (de onde as entregas começam e para onde voltam)</label>
+          <div class="busca">
+            <input id="c-base" autocomplete="off" placeholder="Endereço da loja ou de casa">
+            <button type="button" id="c-base-buscar" class="btn">Localizar</button>
+          </div>
+          <small id="c-base-dica" class="dica"></small>
+          <ul id="c-base-resultados" class="resultados"></ul>
+          <div id="c-base-mapa" class="mini-mapa" hidden></div>
+          <div class="acoes">
+            <button type="button" id="btn-base-gps" class="btn pequeno">Usar minha localização atual</button>
+            <button type="button" id="c-base-manual" class="btn-texto">Marcar no mapa</button>
+          </div>
+        </div>
+
+        <div class="acoes">
+          <button type="submit" class="btn primario">Salvar configurações</button>
+        </div>
+      </form>
+
+      <div class="cartao">
+        <h2>De onde vêm os mapas</h2>
+        <p class="dica">Tudo gratuito, sem chave e sem cartão: mapas e endereços do
+          <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>
+          (busca pelo Nominatim) e cálculo de rotas pelo OSRM, no servidor público da FOSSGIS.
+          Se um endereço estiver errado ou faltando no mapa, qualquer pessoa pode
+          <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener">corrigir o mapa</a>.</p>
+      </div>
+
+      <div class="cartao">
+        <h2>Cópia de segurança</h2>
+        <p class="dica">Os dados ficam guardados só neste aparelho. Exporte de vez em quando para não perder nada se trocar de celular ou limpar o navegador.</p>
+        <div class="acoes">
+          <button type="button" id="btn-exportar" class="btn">Exportar dados</button>
+          <label class="btn">
+            Importar dados
+            <input type="file" id="arquivo-importar" accept="application/json,.json" hidden>
+          </label>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="abas" role="tablist">
+    <button type="button" id="tab-pedidos" class="tab ativa" data-aba="pedidos" role="tab">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg>
+      <span>Pedidos</span>
+    </button>
+    <button type="button" id="tab-clientes" class="tab" data-aba="clientes" role="tab">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5 M16 4.8a3.5 3.5 0 0 1 0 6.4 M18.5 14.8c1.6.8 2.6 2.5 3 5.2"/></svg>
+      <span>Clientes</span>
+    </button>
+    <button type="button" id="tab-rota" class="tab" data-aba="rota" role="tab">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H15a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h6.5"/></svg>
+      <span>Rota</span>
+    </button>
+    <button type="button" id="tab-relatorio" class="tab" data-aba="relatorio" role="tab">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V3 M5 21h15 M9 17v-5 M13 17V8 M17 17v-8"/></svg>
+      <span>Relatório</span>
+    </button>
+    <button type="button" id="tab-ajustes" class="tab" data-aba="ajustes" role="tab">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3 M12 19v3 M2 12h3 M19 12h3 M4.9 4.9l2.1 2.1 M17 17l2.1 2.1 M4.9 19.1L7 17 M17 7l2.1-2.1"/></svg>
+      <span>Ajustes</span>
+    </button>
+  </nav>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
