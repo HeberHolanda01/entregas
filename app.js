@@ -39,6 +39,22 @@ function hojeISO(d = new Date()) {
   return `${d.getFullYear()}-${m}-${dia}`;
 }
 
+// Soma dias a uma data "AAAA-MM-DD" (sem problema de fuso).
+function somarDias(iso, n) {
+  const [a, m, d] = iso.split('-').map(Number);
+  return hojeISO(new Date(a, m - 1, d + n));
+}
+// "Hoje", "Amanhã", "Ontem" ou o dia da semana; com a data curta: "Amanhã · qua, 09/12"
+function rotuloDia(iso, comData = true) {
+  const hoje = hojeISO();
+  const [a, m, d] = iso.split('-').map(Number);
+  const semana = new Date(a, m - 1, d).toLocaleDateString('pt-BR', { weekday: 'short' }).replace('.', '');
+  const data = `${semana}, ${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}`;
+  const nome = iso === hoje ? 'Hoje' : iso === somarDias(hoje, 1) ? 'Amanhã' : iso === somarDias(hoje, -1) ? 'Ontem' : '';
+  if (!nome) return data.charAt(0).toUpperCase() + data.slice(1);
+  return comData ? `${nome} · ${data}` : nome;
+}
+
 // "2026-12-02" -> "quarta-feira, 02/12/2026"
 function dataLonga(iso) {
   const [a, m, d] = iso.split('-').map(Number);
@@ -122,7 +138,8 @@ function posicaoAtual() {
 
 const CHAVES = {
   pedidos: 'entregas.pedidos',
-  rota: 'entregas.rota',
+  rota: 'entregas.rota',      // versão antiga (uma rota só)
+  rotas: 'entregas.rotas',    // uma rota por dia: { "2026-12-09": {...} }
   config: 'entregas.config',
   historico: 'entregas.historico',
   clientes: 'entregas.clientes',
@@ -168,6 +185,18 @@ function recalcularTotais(p) {
 }
 
 // Pedidos da versão antiga (só "descrição" e valor total) viram um pedido com lista de produtos.
+/*
+  Status do pedido, na ordem do dia a dia:
+  pendente -> em preparação -> pronto para entrega -> entregue
+*/
+const STATUS = {
+  pendente: 'Pendente',
+  preparando: 'Em preparação',
+  pronto: 'Pronto para entrega',
+  entregue: 'Entregue'
+};
+const ORDEM_STATUS = ['pendente', 'preparando', 'pronto', 'entregue'];
+
 function normalizarPedido(p) {
   if (!Array.isArray(p.itens) || !p.itens.length) {
     const qtd = Number(p.quantidade) || 1;
@@ -178,6 +207,9 @@ function normalizarPedido(p) {
       : [{ produto: `${p.descricao || 'Pedido'} (${qtd} un.)`, quantidade: 1, preco: valor }];
   }
   p.obs = p.obs || '';
+  // Data da entrega (pedidos antigos ficam para o dia em que foram entregues, ou para hoje).
+  if (!p.dataEntrega) p.dataEntrega = p.entregueEm ? hojeISO(new Date(p.entregueEm)) : hojeISO();
+  if (!STATUS[p.status]) p.status = 'pendente';
   delete p.descricao;
   return recalcularTotais(p);
 }
@@ -191,7 +223,10 @@ function normalizarDia(h) {
 
 const estado = {
   pedidos: ler(CHAVES.pedidos, []).map(normalizarPedido),
-  rota: ler(CHAVES.rota, null),
+  rotas: ler(CHAVES.rotas, {}),  // rotas calculadas, uma por dia
+  diaSel: hojeISO(),             // dia escolhido na barra de cima
+  vista: 'dia',                  // 'dia' ou 'proximos'
+  filtroStatus: 'todos',
   config: Object.assign({ base: '', baseLat: null, baseLng: null }, ler(CHAVES.config, {})),
   historico: ler(CHAVES.historico, []).map(normalizarDia), // versões antigas; o histórico novo fica no IndexedDB
   editandoId: null,
@@ -202,7 +237,25 @@ const estado = {
 };
 
 function salvarPedidos() { gravar(CHAVES.pedidos, estado.pedidos); }
-function salvarRota() { gravar(CHAVES.rota, estado.rota); }
+function salvarRota() { gravar(CHAVES.rotas, estado.rotas); }
+
+// "estado.rota" é sempre a rota do dia escolhido (assim o resto do código não precisa saber de datas).
+Object.defineProperty(estado, 'rota', {
+  get() { return estado.rotas[estado.diaSel] || null; },
+  set(valor) {
+    if (valor) { valor.dia = estado.diaSel; estado.rotas[estado.diaSel] = valor; }
+    else delete estado.rotas[estado.diaSel];
+  }
+});
+// Traz a rota da versão antiga para o dia de hoje e descarta rotas de dias que já passaram.
+{
+  const antiga = ler(CHAVES.rota, null);
+  if (antiga && !estado.rotas[hojeISO()]) estado.rotas[hojeISO()] = antiga;
+  try { localStorage.removeItem(CHAVES.rota); } catch (e) { /* sem problema */ }
+  const limite = somarDias(hojeISO(), -3);
+  Object.keys(estado.rotas).forEach((dia) => { if (dia < limite) delete estado.rotas[dia]; });
+  gravar(CHAVES.rotas, estado.rotas);
+}
 function salvarConfig() { gravar(CHAVES.config, estado.config); }
 function salvarClientes() {
   gravar(CHAVES.clientes, estado.clientes);
@@ -274,8 +327,12 @@ async function carregarHistorico() {
 }
 
 const pedidoPorId = (id) => estado.pedidos.find((p) => p.id === id);
-const pendentes = () => estado.pedidos.filter((p) => p.status === 'pendente');
-const entregues = () => estado.pedidos.filter((p) => p.status === 'entregue');
+// Tudo abaixo vale para o DIA ESCOLHIDO (rota, relatório e lista do dia).
+const pedidosDoDia = (dia = estado.diaSel) => estado.pedidos.filter((p) => p.dataEntrega === dia);
+const pendentes = () => pedidosDoDia().filter((p) => p.status !== 'entregue'); // ainda a entregar
+const entregues = () => pedidosDoDia().filter((p) => p.status === 'entregue');
+// Pedidos de dias que já passaram e não foram entregues.
+const atrasados = () => estado.pedidos.filter((p) => p.dataEntrega < hojeISO() && p.status !== 'entregue');
 
 // ================= 3. MAPAS E ENDEREÇOS (OpenStreetMap, gratuito) =================
 /*
@@ -683,6 +740,7 @@ function validarFormulario() {
   const marcar = (el) => el.setAttribute('aria-invalid', 'true');
   if (!campos.cliente.value.trim()) { erros.push('o nome do cliente'); marcar(campos.cliente); }
   if (campos.endereco.value.trim().length < 5) { erros.push('o endereço'); marcar(campos.endereco); }
+  if (!$('#f-data').value) { erros.push('a data da entrega'); marcar($('#f-data')); }
 
   // Linhas totalmente vazias são ignoradas.
   const itens = lerItens().filter((i) => i.produto || i.precoTexto);
@@ -731,7 +789,9 @@ form.addEventListener('submit', async (e) => {
   const nome = campos.cliente.value.trim();
   const endereco = campos.endereco.value.trim();
   const vinculo = codigoParaPedido(nome, endereco, local);
+  const dataEntrega = $('#f-data').value || estado.diaSel;
   const dados = recalcularTotais({
+    dataEntrega,
     cliente: nome,
     endereco,
     codigoCliente: vinculo.codigo,
@@ -747,27 +807,36 @@ form.addEventListener('submit', async (e) => {
     const p = pedidoPorId(estado.editandoId);
     if (p) {
       const mudouLocal = p.lat !== dados.lat || p.lng !== dados.lng;
-      Object.assign(p, dados);
-      if (mudouLocal && estado.rota && estado.rota.ordem.includes(p.id)) {
-        estado.rota.alterada = true;
+      const rotaDoDia = estado.rotas[p.dataEntrega];
+      if ((mudouLocal || p.dataEntrega !== dados.dataEntrega) && rotaDoDia && rotaDoDia.ordem.includes(p.id)) {
+        rotaDoDia.alterada = true;
         salvarRota();
       }
+      Object.assign(p, dados);
     }
-    avisar('Pedido atualizado.' + sobreCliente, 'ok');
+    avisar(`Pedido atualizado (${rotuloDia(dataEntrega)}).` + sobreCliente, 'ok');
   } else {
+    const rotaDoDia = estado.rotas[dataEntrega];
+    if (rotaDoDia) { rotaDoDia.alterada = true; salvarRota(); }
     estado.pedidos.push(Object.assign({
       id: novoId(),
       status: 'pendente',
       criadoEm: new Date().toISOString(),
       entregueEm: null
     }, dados));
-    avisar('Pedido adicionado.' + sobreCliente, 'ok');
+    avisar(`Pedido adicionado para ${rotuloDia(dataEntrega)}.` + sobreCliente, 'ok');
   }
   salvarPedidos();
   limparFormulario();
   renderizarTudo();
   if (vinculo.novo) renderizarClientes();
 });
+
+function atualizarDicaData() {
+  const v = $('#f-data').value;
+  $('#f-data-dica').textContent = v ? 'Entrega: ' + rotuloDia(v) + (v < hojeISO() ? ' (data que já passou)' : '') : '';
+}
+$('#f-data').addEventListener('input', atualizarDicaData);
 
 function limparFormulario() {
   form.reset();
@@ -780,6 +849,8 @@ function limparFormulario() {
   buscaCliente.value = '';
   sugestoes.innerHTML = '';
   atualizarVinculo();
+  $('#f-data').value = estado.diaSel;
+  atualizarDicaData();
   $('#titulo-form').textContent = 'Novo pedido';
   $('#btn-salvar').textContent = 'Adicionar pedido';
   $('#btn-cancelar').hidden = true;
@@ -796,6 +867,8 @@ function editarPedido(id) {
   campos.cliente.value = p.cliente;
   campos.endereco.value = p.endereco;
   campos.obs.value = p.obs || '';
+  $('#f-data').value = p.dataEntrega;
+  atualizarDicaData();
   caixaItens.innerHTML = '';
   p.itens.forEach((i) => adicionarLinhaItem(i));
   $('#titulo-form').textContent = 'Editar pedido';
@@ -1092,20 +1165,39 @@ function excluirPedido(id) {
   renderizarTudo();
 }
 
-function alternarEntregue(id) {
+// Muda o status de um pedido (pendente, em preparação, pronto, entregue).
+function definirStatus(id, status) {
   const p = pedidoPorId(id);
-  if (!p) return;
-  if (p.status === 'entregue') {
-    p.status = 'pendente';
-    p.entregueEm = null;
-  } else {
-    p.status = 'entregue';
+  if (!p || !STATUS[status] || p.status === status) return;
+  if (status === 'entregue') {
+    p.statusAntes = p.status;
     p.entregueEm = new Date().toISOString();
     avisar(`Entrega para ${p.cliente} registrada.`, 'ok');
+  } else {
+    p.entregueEm = null;
   }
+  p.status = status;
   salvarPedidos();
   renderizarTudo();
   if (estado.rota) desenharRotaNoMapa();
+}
+
+// Botão "Entregue" / "Desfazer": desfazer volta ao status de antes (normalmente "pronto").
+function alternarEntregue(id) {
+  const p = pedidoPorId(id);
+  if (!p) return;
+  definirStatus(id, p.status === 'entregue' ? (p.statusAntes && p.statusAntes !== 'entregue' ? p.statusAntes : 'pronto') : 'entregue');
+}
+
+document.addEventListener('change', (e) => {
+  const sel = e.target.closest('select[data-status]');
+  if (sel) definirStatus(sel.dataset.status, sel.value);
+});
+
+function seletorStatus(p) {
+  return `<select class="status-sel st-${p.status}" data-status="${esc(p.id)}" aria-label="Status do pedido de ${esc(p.cliente)}">
+    ${ORDEM_STATUS.map((s) => `<option value="${s}" ${s === p.status ? 'selected' : ''}>${STATUS[s]}</option>`).join('')}
+  </select>`;
 }
 
 // Telefone e referência vêm da agenda (se o pedido for de um cliente cadastrado).
@@ -1128,8 +1220,13 @@ function htmlPedido(p, extras = '') {
           <td>${esc(i.produto)}<small>${dinheiro(i.preco)} cada</small></td>
           <td class="sub">${dinheiro(i.quantidade * i.preco)}</td>
         </tr>`).join('');
+  const outraData = p.dataEntrega !== estado.diaSel;
   return `
-    ${entregue ? `<span class="etiqueta ok">Entregue às ${hora(p.entregueEm)}</span>` : ''}
+    <div class="status-linha">
+      ${seletorStatus(p)}
+      ${entregue ? `<span class="etiqueta ok">Entregue às ${hora(p.entregueEm)}</span>` : ''}
+      ${outraData ? `<span class="data-pedido ${p.dataEntrega < hojeISO() && !entregue ? 'atrasado' : ''}">${esc(rotuloDia(p.dataEntrega))}</span>` : ''}
+    </div>
     <dl class="ficha">
       <dt>Cliente:</dt><dd class="item-nome">${p.codigoCliente != null ? `<span class="codigo">${codigoTexto(p.codigoCliente)}</span> ` : ''}${esc(p.cliente)}</dd>
       <dt>Endereço:</dt><dd>${esc(p.endereco)}</dd>
@@ -1144,23 +1241,114 @@ function htmlPedido(p, extras = '') {
     ${extras}`;
 }
 
-function renderizarPedidos() {
-  const lista = $('#lista-pedidos');
-  const todos = [...pendentes(), ...entregues()];
-  $('#contagem').textContent = todos.length ? `${pendentes().length} a entregar · ${entregues().length} entregues` : '';
-  if (!todos.length) {
-    lista.innerHTML = '<li class="vazio">Nenhum pedido ainda. Cadastre o primeiro acima.</li>';
-    return;
-  }
-  lista.innerHTML = todos.map((p) => `
-    <li class="item ${p.status === 'entregue' ? 'entregue' : ''}">
-      ${htmlPedido(p, `
+function htmlAcoesPedido(p) {
+  return `
         <div class="item-acoes">
           <button type="button" class="btn-texto" data-acao="entregue" data-id="${esc(p.id)}">${p.status === 'entregue' ? 'Desfazer entrega' : 'Marcar entregue'}</button>
           <button type="button" class="btn-texto" data-acao="editar" data-id="${esc(p.id)}">Editar</button>
           <button type="button" class="btn-texto" data-acao="excluir" data-id="${esc(p.id)}">Excluir</button>
-        </div>`)}
+        </div>`;
+}
+
+// Cartão resumido, usado na vista "Próximos dias".
+function htmlPedidoCompacto(p) {
+  return `
+    <li class="item compacto ${p.status === 'entregue' ? 'entregue' : ''}">
+      <div class="linha-topo">
+        <span class="item-nome">${p.codigoCliente != null ? `<span class="codigo">${codigoTexto(p.codigoCliente)}</span> ` : ''}${esc(p.cliente)}</span>
+        <span class="item-valor">${dinheiro(p.valor)}</span>
+      </div>
+      <p class="item-end">${esc(p.endereco)}</p>
+      <p class="resumo-itens">${esc(p.itens.map((i) => `${i.quantidade}× ${i.produto}`).join(', '))}</p>
+      <div class="status-linha">${seletorStatus(p)}</div>
+      ${htmlAcoesPedido(p)}
+    </li>`;
+}
+
+// Ordem fixa (de cadastro): o pedido não "pula" de lugar quando o status muda.
+const ordenarPedidos = (lista) => lista.slice().sort((a, b) => String(a.criadoEm).localeCompare(String(b.criadoEm)));
+
+function renderizarPedidos() {
+  const lista = $('#lista-pedidos');
+  document.querySelectorAll('[data-vista]').forEach((b) => b.classList.toggle('ativo', b.dataset.vista === estado.vista));
+
+  // Aviso de pedidos atrasados (de dias que já passaram e não foram entregues)
+  const atr = atrasados();
+  const avisoAtr = $('#aviso-atrasados');
+  avisoAtr.hidden = !(atr.length && estado.diaSel === hojeISO());
+  avisoAtr.innerHTML = atr.length
+    ? `<p>${atr.length} ${atr.length === 1 ? 'pedido de dia anterior ainda não foi entregue' : 'pedidos de dias anteriores ainda não foram entregues'}.</p>
+       <div class="acoes"><button type="button" class="btn pequeno" data-acao="trazer-atrasados">Passar para hoje</button>
+       <button type="button" class="btn pequeno" data-acao="ver-proximos">Ver na lista</button></div>`
+    : '';
+
+  if (estado.vista === 'proximos') {
+    $('#titulo-lista').textContent = 'Próximos dias';
+    $('#filtro-status').innerHTML = '';
+    // Agrupa por data: atrasados primeiro, depois hoje em diante.
+    const hoje = hojeISO();
+    const visiveis = estado.pedidos.filter((p) => p.dataEntrega >= hoje || p.status !== 'entregue');
+    const dias = [...new Set(visiveis.map((p) => p.dataEntrega))].sort();
+    $('#contagem').textContent = visiveis.length ? `${visiveis.filter((p) => p.status !== 'entregue').length} a entregar em ${dias.length} ${dias.length === 1 ? 'dia' : 'dias'}` : '';
+    if (!dias.length) {
+      lista.innerHTML = '<li class="vazio">Nenhum pedido programado. Escolha uma data no formulário para cadastrar pedidos de amanhã ou dos próximos dias.</li>';
+      return;
+    }
+    lista.innerHTML = dias.map((dia) => {
+      const doDia = ordenarPedidos(visiveis.filter((p) => p.dataEntrega === dia));
+      const abertos = doDia.filter((p) => p.status !== 'entregue');
+      const prontos = doDia.filter((p) => p.status === 'pronto').length;
+      const atrasado = dia < hoje;
+      return `
+      <li class="grupo-dia">
+        <div class="grupo-cab ${atrasado ? 'atrasado' : ''}">
+          <div><b>${esc(rotuloDia(dia))}</b><br><span>${atrasado ? 'atrasado · ' : ''}${doDia.length} ${doDia.length === 1 ? 'pedido' : 'pedidos'} · ${abertos.length} a entregar · ${prontos} ${prontos === 1 ? 'pronto' : 'prontos'} · ${dinheiro(doDia.reduce((s, p) => s + p.valor, 0))}</span></div>
+          <button type="button" class="chip" data-acao="abrir-dia" data-id="${dia}">Abrir dia</button>
+        </div>
+        <ul class="lista">${doDia.map(htmlPedidoCompacto).join('')}</ul>
+      </li>`;
+    }).join('');
+    return;
+  }
+
+  // Vista do dia escolhido
+  $('#titulo-lista').textContent = 'Pedidos de ' + rotuloDia(estado.diaSel).replace(' · ', ', ');
+  const doDia = pedidosDoDia();
+  const contar = (s) => doDia.filter((p) => p.status === s).length;
+  $('#filtro-status').innerHTML = doDia.length ? [['todos', 'Todos', doDia.length], ...ORDEM_STATUS.map((s) => [s, STATUS[s], contar(s)])]
+    .map(([id, nome, n]) => `<button type="button" class="chip ${estado.filtroStatus === id ? 'ativo' : ''}" data-filtro="${id}">${nome} <b>${n}</b></button>`).join('') : '';
+  const filtrados = ordenarPedidos(estado.filtroStatus === 'todos' ? doDia : doDia.filter((p) => p.status === estado.filtroStatus));
+  $('#contagem').textContent = doDia.length ? `${pendentes().length} a entregar · ${entregues().length} entregues` : '';
+  if (!doDia.length) {
+    lista.innerHTML = `<li class="vazio">Nenhum pedido para ${esc(rotuloDia(estado.diaSel).toLowerCase())}. Cadastre acima${estado.diaSel === hojeISO() ? ' ou veja os <b>Próximos dias</b>' : ''}.</li>`;
+    return;
+  }
+  if (!filtrados.length) {
+    lista.innerHTML = `<li class="vazio">Nenhum pedido com status "${esc(STATUS[estado.filtroStatus])}" neste dia.</li>`;
+    return;
+  }
+  lista.innerHTML = filtrados.map((p) => `
+    <li class="item ${p.status === 'entregue' ? 'entregue' : ''}">
+      ${htmlPedido(p, htmlAcoesPedido(p))}
     </li>`).join('');
+}
+
+document.addEventListener('click', (e) => {
+  const v = e.target.closest('[data-vista]');
+  if (v) { estado.vista = v.dataset.vista; renderizarPedidos(); return; }
+  const f = e.target.closest('[data-filtro]');
+  if (f) { estado.filtroStatus = f.dataset.filtro; renderizarPedidos(); }
+});
+
+function trazerAtrasados() {
+  const atr = atrasados();
+  if (!atr.length || !confirm(`Passar ${atr.length} pedido(s) atrasado(s) para hoje?`)) return;
+  atr.forEach((p) => { p.dataEntrega = hojeISO(); });
+  if (estado.rotas[hojeISO()]) estado.rotas[hojeISO()].alterada = true;
+  salvarPedidos();
+  salvarRota();
+  mudarDia(hojeISO());
+  avisar('Pedidos atrasados passados para hoje.', 'ok');
 }
 
 // Um único "ouvinte" para os botões das listas (mais simples que um por botão).
@@ -1173,6 +1361,9 @@ document.addEventListener('click', (e) => {
     editar: () => editarPedido(id),
     excluir: () => excluirPedido(id),
     'pdf-historico': () => pdfDoHistorico(id),
+    'abrir-dia': () => { estado.vista = 'dia'; mudarDia(id); window.scrollTo(0, 0); },
+    'trazer-atrasados': () => trazerAtrasados(),
+    'ver-proximos': () => { estado.vista = 'proximos'; renderizarPedidos(); },
     'pedido-cliente': () => novoPedidoParaCliente(Number(id)),
     'editar-cliente': () => abrirFormCliente(clientePorCodigo(Number(id))),
     'excluir-cliente': () => excluirCliente(Number(id)),
@@ -1221,7 +1412,8 @@ function rotaDesatualizada() {
   if (!r) return false;
   if (r.alterada) return true;
   const naRota = new Set(r.ordem);
-  return pendentes().some((p) => !naRota.has(p.id)) || r.ordem.some((id) => !pedidoPorId(id));
+  return pendentes().some((p) => !naRota.has(p.id)) ||
+    r.ordem.some((id) => { const p = pedidoPorId(id); return !p || p.dataEntrega !== estado.diaSel; });
 }
 
 // Distância em linha reta entre dois pontos, em metros (fórmula de Haversine).
@@ -1507,7 +1699,7 @@ async function calcularRota(usarGps) {
   }
   let paradas = pendentes();
   if (!paradas.length) {
-    avisar('Não há entregas pendentes para calcular.', 'erro');
+    avisar(`Não há entregas a fazer em ${rotuloDia(estado.diaSel).toLowerCase()}.`, 'erro');
     return;
   }
   const semLocal = paradas.filter((p) => p.lat == null);
@@ -1673,7 +1865,7 @@ function renderizarRota() {
 
   const t = r.trechos || [];
   const idsRota = r.ordem.filter((id) => pedidoPorId(id));
-  const faltam = idsRota.filter((id) => pedidoPorId(id).status === 'pendente');
+  const faltam = idsRota.filter((id) => pedidoPorId(id).status !== 'entregue');
   // Quilômetros já feitos: trechos até a última entrega marcada como feita (na ordem da rota).
   let ultimaFeita = -1;
   r.ordem.forEach((id, i) => { const p = pedidoPorId(id); if (p && p.status === 'entregue') ultimaFeita = i; });
@@ -1866,24 +2058,25 @@ async function calcularCombustivel(dia) {
 
 function diaAtual() {
   return {
-    data: hojeISO(),
+    data: estado.diaSel,
     base: estado.config.base,
     baseLat: estado.config.baseLat,
     baseLng: estado.config.baseLng,
-    pedidos: JSON.parse(JSON.stringify(estado.pedidos)),
+    pedidos: JSON.parse(JSON.stringify(pedidosDoDia())),
     rota: estado.rota ? JSON.parse(JSON.stringify(estado.rota)) : null
   };
 }
 
 function renderizarRelatorio() {
-  const s = resumoDe(estado.pedidos);
+  $('#rel-titulo').textContent = 'Resumo de ' + rotuloDia(estado.diaSel).replace(' · ', ', ');
+  const s = resumoDe(pedidosDoDia());
   $('#rel-resumo').innerHTML = `
     <div class="numero"><b>${s.entregues} de ${s.total}</b><span>pedidos entregues</span></div>
     <div class="numero"><b>${dinheiro(s.valorEntregue)}</b><span>valor entregue</span></div>
     <div class="numero"><b>${s.itensEntregues}</b><span>itens entregues</span></div>
     <div class="numero"><b>${estado.rota ? km(estado.rota.distanciaM) : '—'}</b><span>rota planejada</span></div>`;
 
-  const prods = produtosEntregues(estado.pedidos);
+  const prods = produtosEntregues(pedidosDoDia());
   $('#rel-produtos').innerHTML = prods.length
     ? prods.map((x) => `<li><span>${x.quantidade}× ${esc(x.produto)}</span><b>${dinheiro(x.valor)}</b></li>`).join('')
     : '<li class="sub">Nenhuma entrega marcada ainda.</li>';
@@ -2189,15 +2382,17 @@ async function baixarPdf(dia) {
 }
 
 $('#btn-pdf').addEventListener('click', async () => {
-  if (!estado.pedidos.length) { avisar('Não há pedidos no dia para o relatório.', 'erro'); return; }
+  if (!pedidosDoDia().length) { avisar('Não há pedidos neste dia para o relatório.', 'erro'); return; }
   if (await baixarPdf(diaAtual())) avisar('PDF gerado.', 'ok');
 });
 
 $('#btn-finalizar').addEventListener('click', async () => {
-  const s = resumoDe(estado.pedidos);
-  if (!s.entregues) { avisar('Nenhuma entrega marcada como feita ainda.', 'erro'); return; }
-  const msg = `Finalizar o dia com ${s.entregues} ${s.entregues === 1 ? 'entrega' : 'entregas'} (${dinheiro(s.valorEntregue)})?` +
-    (s.pendentes ? `\n\n${s.pendentes} pedido(s) não entregue(s) continuam na lista para amanhã.` : '');
+  const s = resumoDe(pedidosDoDia());
+  if (!s.entregues) { avisar('Nenhuma entrega marcada como feita neste dia ainda.', 'erro'); return; }
+  const diaFinal = estado.diaSel;
+  const seguinte = somarDias(diaFinal, 1);
+  const msg = `Finalizar ${rotuloDia(diaFinal)} com ${s.entregues} ${s.entregues === 1 ? 'entrega' : 'entregas'} (${dinheiro(s.valorEntregue)})?` +
+    (s.pendentes ? `\n\n${s.pendentes} pedido(s) não entregue(s) passam para ${rotuloDia(seguinte)}.` : '');
   if (!confirm(msg)) return;
 
   const dia = diaAtual();
@@ -2207,7 +2402,10 @@ $('#btn-finalizar').addEventListener('click', async () => {
     Object.assign({ id: novoId(), finalizadoEm: new Date().toISOString() }, dia))));
   await historicoPronto; // garante que o histórico já foi carregado antes de acrescentar
   estado.historico.unshift(registro);
-  estado.pedidos = estado.pedidos.filter((p) => p.status !== 'entregue');
+  // Tira as entregas feitas DESTE dia; as não entregues deste dia passam para o dia seguinte.
+  estado.pedidos = estado.pedidos.filter((p) => !(p.dataEntrega === diaFinal && p.status === 'entregue'));
+  estado.pedidos.forEach((p) => { if (p.dataEntrega === diaFinal) p.dataEntrega = seguinte; });
+  if (s.pendentes && estado.rotas[seguinte]) estado.rotas[seguinte].alterada = true;
   estado.rota = null;
   salvarHistorico();
   salvarPedidos();
@@ -2284,7 +2482,7 @@ formConfig.addEventListener('submit', async (e) => {
 $('#btn-exportar').addEventListener('click', () => {
   const dados = {
     app: 'entregas-do-dia', versao: 2, exportadoEm: new Date().toISOString(),
-    pedidos: estado.pedidos, rota: estado.rota, historico: estado.historico, config: estado.config,
+    pedidos: estado.pedidos, rotas: estado.rotas, historico: estado.historico, config: estado.config,
     clientes: estado.clientes, proximoCodigo: estado.proximoCodigo
   };
   baixarArquivo(new Blob([JSON.stringify(dados, null, 2)], { type: 'application/json' }), `backup-entregas-${hojeISO()}.json`);
@@ -2299,7 +2497,7 @@ $('#arquivo-importar').addEventListener('change', async (e) => {
     if (dados.app !== 'entregas-do-dia' || !Array.isArray(dados.pedidos)) throw new Error('Arquivo não reconhecido.');
     if (!confirm('Substituir os dados deste aparelho pelos do backup?')) return;
     estado.pedidos = dados.pedidos.map(normalizarPedido);
-    estado.rota = dados.rota || null;
+    estado.rotas = dados.rotas && typeof dados.rotas === 'object' ? dados.rotas : (dados.rota ? { [hojeISO()]: dados.rota } : {});
     await historicoPronto;
     estado.historico = (Array.isArray(dados.historico) ? dados.historico : []).map(normalizarDia);
     estado.clientes = Array.isArray(dados.clientes) ? dados.clientes : [];
@@ -2328,18 +2526,49 @@ function mostrarAba(nome) {
   });
   window.scrollTo(0, 0);
   reajustarMapas();
-  if (nome === 'rota' && estado.rota) desenharRotaNoMapa();
+  if (nome === 'rota') { if (estado.rota) desenharRotaNoMapa(); else limparMapa(); }
 }
 document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => mostrarAba(t.dataset.aba)));
 
 function renderizarTopo() {
   const d = dataLonga(hojeISO());
   $('#data-hoje').textContent = d.charAt(0).toUpperCase() + d.slice(1);
-  const pend = pendentes();
-  $('#resumo-topo').innerHTML = pend.length
-    ? `<b>${pend.length}</b> a entregar · <b>${dinheiro(pend.reduce((s, p) => s + p.valor, 0))}</b>`
-    : (estado.pedidos.length ? 'Tudo entregue!' : '');
+  const aFazer = (dia) => estado.pedidos.filter((p) => p.dataEntrega === dia && p.status !== 'entregue');
+  const hoje = aFazer(hojeISO());
+  const amanha = aFazer(somarDias(hojeISO(), 1));
+  $('#resumo-topo').innerHTML = `Hoje: <b>${hoje.length}</b> a entregar · <b>${dinheiro(hoje.reduce((s, p) => s + p.valor, 0))}</b>` +
+    (amanha.length ? ` · Amanhã: <b>${amanha.length}</b>` : '');
+  renderizarBarraDia();
 }
+
+// ---- Barra do dia escolhido ----
+function renderizarBarraDia() {
+  $('#dia-rotulo').textContent = rotuloDia(estado.diaSel, false).split(',')[0];
+  $('#dia-escolhido').value = estado.diaSel;
+  document.querySelectorAll('[data-ir]').forEach((b) => {
+    const alvo = b.dataset.ir === 'hoje' ? hojeISO() : somarDias(hojeISO(), 1);
+    b.classList.toggle('ativo', alvo === estado.diaSel);
+  });
+}
+
+function mudarDia(dia) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dia)) return;
+  estado.diaSel = dia;
+  estado.filtroStatus = 'todos';
+  if (!estado.editandoId) { $('#f-data').value = dia; atualizarDicaData(); }
+  renderizarTudo();
+  if ($('#aba-rota').classList.contains('ativa')) {
+    if (estado.rota) desenharRotaNoMapa();
+    else limparMapa();
+  }
+}
+$('#dia-anterior').addEventListener('click', () => mudarDia(somarDias(estado.diaSel, -1)));
+$('#dia-proximo').addEventListener('click', () => mudarDia(somarDias(estado.diaSel, 1)));
+$('#dia-escolhido').addEventListener('change', (e) => { if (e.target.value) mudarDia(e.target.value); });
+document.querySelectorAll('[data-ir]').forEach((b) => b.addEventListener('click', () => {
+  estado.vista = 'dia';
+  mudarDia(b.dataset.ir === 'hoje' ? hojeISO() : somarDias(hojeISO(), 1));
+}));
 
 function renderizarTudo() {
   renderizarTopo();
@@ -2350,7 +2579,10 @@ function renderizarTudo() {
   renderizarRelatorio();
 }
 
+salvarPedidos(); // grava já convertidos os pedidos de versões antigas (data e status)
 adicionarLinhaItem();
+$('#f-data').value = estado.diaSel;
+atualizarDicaData();
 renderizarTudo();
 if (estado.config.baseLat == null) mostrarAba('ajustes');
 preencherAjustes();

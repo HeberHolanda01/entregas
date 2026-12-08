@@ -29,6 +29,20 @@
     <p id="resumo-topo" class="resumo-topo"></p>
   </header>
 
+  <!-- Dia escolhido: vale para a lista de pedidos, a rota e o relatório -->
+  <div class="barra-dia" role="group" aria-label="Dia das entregas">
+    <button type="button" id="dia-anterior" class="btn-seta" aria-label="Dia anterior">‹</button>
+    <label class="dia-atual">
+      <span id="dia-rotulo" class="dia-rotulo">Hoje</span>
+      <input type="date" id="dia-escolhido" aria-label="Escolher a data das entregas">
+    </label>
+    <button type="button" id="dia-proximo" class="btn-seta" aria-label="Próximo dia">›</button>
+    <div class="atalhos-dia">
+      <button type="button" class="chip" data-ir="hoje">Hoje</button>
+      <button type="button" class="chip" data-ir="amanha">Amanhã</button>
+    </div>
+  </div>
+
   <main>
     <!-- ============ ABA 1: PEDIDOS ============ -->
     <section id="aba-pedidos" class="aba ativa" aria-labelledby="tab-pedidos">
@@ -44,6 +58,12 @@
             <button type="button" id="f-desvincular" class="btn-texto">Trocar</button>
           </div>
         </div>
+
+        <label class="campo">
+          <span>Data da entrega</span>
+          <input type="date" id="f-data" required>
+        </label>
+        <small id="f-data-dica" class="dica"></small>
 
         <label class="campo">
           <span>Nome do cliente</span>
@@ -93,9 +113,15 @@
       </form>
 
       <div class="lista-cabecalho">
-        <h2>Pedidos do dia</h2>
+        <h2 id="titulo-lista">Pedidos do dia</h2>
         <span id="contagem" class="sub"></span>
       </div>
+      <div class="filtros" role="group" aria-label="Como ver os pedidos">
+        <button type="button" class="chip" data-vista="dia">Do dia escolhido</button>
+        <button type="button" class="chip" data-vista="proximos">Próximos dias</button>
+      </div>
+      <div id="filtro-status" class="filtros" role="group" aria-label="Filtrar por status"></div>
+      <div id="aviso-atrasados" class="aviso" hidden></div>
       <ul id="lista-pedidos" class="lista"></ul>
     </section>
 
@@ -179,7 +205,7 @@
     <!-- ============ ABA 3: RELATÓRIO ============ -->
     <section id="aba-relatorio" class="aba" aria-labelledby="tab-relatorio">
       <div class="cartao">
-        <h2>Resumo do dia</h2>
+        <h2 id="rel-titulo">Resumo do dia</h2>
         <div id="rel-resumo" class="numeros"></div>
         <h3 class="sub">Produtos entregues hoje</h3>
         <ul id="rel-produtos" class="resumo-produtos"></ul>
@@ -187,7 +213,7 @@
           <button type="button" id="btn-pdf" class="btn">Gerar PDF agora</button>
           <button type="button" id="btn-finalizar" class="btn primario">Finalizar dia e salvar relatório</button>
         </div>
-        <p class="dica">Ao finalizar, as entregas feitas vão para o histórico (com o PDF) e os pedidos não entregues continuam na lista para o próximo dia.</p>
+        <p class="dica">Ao finalizar, as entregas feitas no dia escolhido vão para o histórico (com o PDF) e os pedidos não entregues passam para o dia seguinte.</p>
       </div>
 
       <div class="lista-cabecalho">

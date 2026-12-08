@@ -69,7 +69,16 @@ Toda vez que mudar um arquivo, envie de novo e **aumente a versão** no começo 
 
 **Primeira vez, em Ajustes:** informe o **ponto de saída** (loja ou casa), toque em **Localizar** ou em **Usar minha localização atual**, confira o pino e toque em **Salvar configurações**.
 
-1. **Pedidos:** preencha o nome do cliente e, no endereço, toque em **Localizar**.
+**Pedidos programados (para outros dias):**
+- **Barra do dia** (logo abaixo do topo): escolha o dia com **Hoje**, **Amanhã**, as setas **‹ ›** ou o calendário. A lista de pedidos, a **rota** e o **relatório** passam a mostrar só esse dia.
+- **Data da entrega:** todo pedido tem uma data. O formulário já vem com o dia escolhido; troque no calendário para cadastrar para amanhã ou qualquer outra data.
+- **Status:** cada pedido tem um seletor com **Pendente → Em preparação → Pronto para entrega → Entregue**. Os botões de filtro mostram quantos pedidos há em cada status e deixam ver só um deles.
+- **Próximos dias:** mostra todos os pedidos agrupados por data, com quantos faltam entregar, quantos estão prontos e o valor de cada dia. **Abrir dia** vai direto para aquela data.
+- **Atrasados:** se ficar algum pedido de um dia que já passou sem entregar, aparece um aviso em Hoje, com o botão **Passar para hoje**.
+- **Rotas independentes:** cada dia tem a sua rota. Calcular a de amanhã não mistura os pedidos de hoje, e a rota de cada dia fica guardada.
+- **Finalizar o dia:** finaliza só o dia escolhido. As entregas feitas vão para o histórico com o PDF, e as não entregues passam para o dia seguinte.
+
+1. **Pedidos:** escolha a data da entrega, preencha o nome do cliente e, no endereço, toque em **Localizar**.
    - Se aparecerem várias opções, toque na certa.
    - Confira o pino no mapinho. **Se ele não estiver na casa exata, arraste-o.** No Brasil, muitas ruas do OpenStreetMap ainda não têm os números das casas, então o pino pode cair no meio da rua.
    - Não achou? Toque em **Marcar o local no mapa** e toque no ponto da entrega.
@@ -107,7 +116,7 @@ O PDF traz o resumo do dia; as entregas na ordem em que aconteceram (horário, c
 
 ## 7. Onde ficam os dados
 
-Tudo fica guardado **no próprio aparelho**, sem servidor e sem custo: pedidos do dia, rota, ajustes e a agenda de clientes no `localStorage`, e o histórico de dias no IndexedDB, que tem muito mais espaço. O backup leva tudo, inclusive a agenda e o contador de códigos. Por isso:
+Tudo fica guardado **no próprio aparelho**, sem servidor e sem custo: pedidos (de todos os dias, com data e status), rotas de cada dia, ajustes e a agenda de clientes no `localStorage`, e o histórico de dias no IndexedDB, que tem muito mais espaço. O backup leva tudo, inclusive a agenda e o contador de códigos. Por isso:
 
 - Os dados de um celular não aparecem em outro.
 - Se o navegador for limpo, os dados são apagados. Use **Ajustes → Exportar dados** de vez em quando e guarde o arquivo no Google Drive ou no WhatsApp.
