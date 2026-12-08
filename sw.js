@@ -5,7 +5,7 @@
 
   Quando mudar algum arquivo e publicar de novo, aumente o número da VERSAO.
 */
-const VERSAO = 'entregas-v7';
+const VERSAO = 'entregas-v8';
 const ARQUIVOS = [
   './',
   './index.html',

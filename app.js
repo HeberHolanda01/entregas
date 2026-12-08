@@ -57,7 +57,7 @@ function hora(isoCompleto) {
 
 function km(metros) {
   const v = (Number(metros) || 0) / 1000;
-  return v.toLocaleString('pt-BR', { maximumFractionDigits: v < 10 ? 1 : 0 }) + ' km';
+  return v.toLocaleString('pt-BR', { maximumFractionDigits: v < 100 ? 1 : 0 }) + ' km';
 }
 function duracao(ms) {
   const min = Math.round((Number(ms) || 0) / 60000);
@@ -110,7 +110,8 @@ function posicaoAtual() {
   return new Promise((resolve, reject) => {
     if (!navigator.geolocation) return reject(new Error('Este aparelho não informa a localização.'));
     navigator.geolocation.getCurrentPosition(
-      (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+      // precisaoM: margem de erro informada pelo aparelho, em metros (computador costuma errar muito).
+      (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude, precisaoM: Math.round(pos.coords.accuracy || 0) }),
       () => reject(new Error('Não consegui pegar sua localização. Verifique se o GPS e a permissão estão ligados.')),
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
     );
@@ -374,10 +375,29 @@ async function buscarEndereco(texto) {
   }
   if (!resp.ok) throw new Error('A busca de endereços não respondeu agora. Tente de novo em instantes.');
   const dados = await resp.json();
-  const lista = dados.map((d) => ({ texto: d.display_name, lat: Number(d.lat), lng: Number(d.lon) }));
+  const lista = dados.map((d) => ({ texto: d.display_name, lat: Number(d.lat), lng: Number(d.lon), precisao: precisaoDoResultado(d) }));
   cacheBuscas.set(q, lista);
   return lista;
 }
+
+/*
+  Quão perto da casa o resultado da busca chegou (campo place_rank do Nominatim):
+  - 'exato': achou o número da casa ou o prédio;
+  - 'rua': achou só a rua (o pino fica em algum ponto dela);
+  - 'aproximado': achou só o bairro ou a cidade (o pino NÃO está na casa).
+  Um pino arrastado ou marcado à mão vira 'manual' (confirmado pela pessoa).
+*/
+function precisaoDoResultado(d) {
+  const rank = Number(d.place_rank) || 0;
+  if (rank >= 30 || ['house', 'building'].includes(d.addresstype)) return 'exato';
+  if (rank >= 26) return 'rua';
+  return 'aproximado';
+}
+const MENSAGEM_PRECISAO = {
+  exato: 'Encontrado com o número da casa.',
+  rua: 'Encontrei a rua, mas não o número: arraste o pino até a casa certa.',
+  aproximado: 'Atenção: encontrei só o bairro ou a cidade, o pino NÃO está na casa. Arraste até o local certo ou use "Marcar o local no mapa".'
+};
 
 // "Rua X, 10, Bairro, Fortaleza, Região..., Ceará, Brasil" -> as 4 primeiras partes
 const textoCurto = (t) => String(t).split(',').slice(0, 4).join(',').trim();
@@ -408,10 +428,11 @@ function criarSeletorEndereco(prefixo, aoDefinir) {
     mostrarDica('');
   }
 
-  function definir(pos, mensagem) {
-    aoDefinir({ lat: pos.lat, lng: pos.lng });
+  function definir(pos, mensagem, alerta) {
+    aoDefinir({ lat: pos.lat, lng: pos.lng, precisao: pos.precisao || null });
     if (mini) mini._vista = { lat: pos.lat, lng: pos.lng, zoom: mini.getZoom() };
-    mostrarDica(mensagem || 'Local confirmado.', true);
+    mostrarDica(mensagem || 'Local confirmado.', !alerta);
+    dica.classList.toggle('alerta', !!alerta);
   }
 
   async function mostrarMapa(pos, zoom) {
@@ -422,11 +443,11 @@ function criarSeletorEndereco(prefixo, aoDefinir) {
       pino = L.marker([pos.lat, pos.lng], { draggable: true, icon: iconePino('', '') }).addTo(mini);
       pino.on('dragend', () => {
         const p = pino.getLatLng();
-        definir({ lat: p.lat, lng: p.lng }, 'Posição ajustada no mapa.');
+        definir({ lat: p.lat, lng: p.lng, precisao: 'manual' }, 'Posição ajustada no mapa.');
       });
       mini.on('click', (e) => {
         pino.setLatLng(e.latlng);
-        definir({ lat: e.latlng.lat, lng: e.latlng.lng }, 'Local marcado no mapa.');
+        definir({ lat: e.latlng.lat, lng: e.latlng.lng, precisao: 'manual' }, 'Local marcado no mapa.');
       });
     } else {
       pino.setLatLng([pos.lat, pos.lng]);
@@ -438,7 +459,8 @@ function criarSeletorEndereco(prefixo, aoDefinir) {
 
   async function escolher(r) {
     lista.innerHTML = '';
-    definir(r, 'Encontrado: ' + textoCurto(r.texto) + '. Se o pino não estiver no lugar exato, arraste-o.');
+    const impreciso = r.precisao === 'rua' || r.precisao === 'aproximado';
+    definir(r, textoCurto(r.texto) + '. ' + (MENSAGEM_PRECISAO[r.precisao] || 'Confira o pino e arraste se precisar.'), impreciso);
     try { await mostrarMapa(r, 17); } catch (e) { /* sem mapa: a posição já ficou guardada */ }
   }
 
@@ -456,7 +478,8 @@ function criarSeletorEndereco(prefixo, aoDefinir) {
         return;
       }
       if (resultados.length === 1) { await escolher(resultados[0]); return; }
-      lista.innerHTML = resultados.map((r, i) => `<li><button type="button" data-i="${i}">${esc(r.texto)}</button></li>`).join('');
+      const selo = { exato: '', rua: ' <span class="selo">só a rua</span>', aproximado: ' <span class="selo forte">só bairro/cidade</span>' };
+      lista.innerHTML = resultados.map((r, i) => `<li><button type="button" data-i="${i}">${esc(r.texto)}${selo[r.precisao] || ''}</button></li>`).join('');
       mostrarDica('Toque no endereço certo:');
     } catch (e) {
       mostrarDica(e.message);
@@ -490,7 +513,10 @@ function criarSeletorEndereco(prefixo, aoDefinir) {
     limpar,
     // Mostra um local já salvo (ao editar).
     mostrar(pos, mensagem) {
-      definir(pos, mensagem);
+      const impreciso = pos.precisao === 'aproximado' || (pos.precisaoM && pos.precisaoM > 100);
+      definir(pos, impreciso ? mensagem + ' ' + (pos.precisaoM > 100
+        ? `A localização veio com margem de erro de ${km(pos.precisaoM)}: confira e arraste o pino.`
+        : MENSAGEM_PRECISAO.aproximado) : mensagem, impreciso);
       mostrarMapa(pos, 17).catch(() => {});
     },
     // Usado ao salvar sem ter tocado em Localizar: pega o primeiro resultado.
@@ -712,7 +738,8 @@ form.addEventListener('submit', async (e) => {
     itens,
     obs: campos.obs.value.trim(),
     lat: local.lat,
-    lng: local.lng
+    lng: local.lng,
+    precisao: local.precisao || null
   });
   const sobreCliente = vinculo.novo ? ` Cliente salvo na agenda com o código ${codigoTexto(vinculo.codigo)}.` : '';
 
@@ -775,7 +802,7 @@ function editarPedido(id) {
   $('#btn-salvar').textContent = 'Salvar alterações';
   $('#btn-cancelar').hidden = false;
   mostrarAba('pedidos');
-  if (p.lat != null) seletorPedido.mostrar({ lat: p.lat, lng: p.lng }, 'Local salvo deste pedido. Arraste o pino se precisar ajustar.');
+  if (p.lat != null) seletorPedido.mostrar({ lat: p.lat, lng: p.lng, precisao: p.precisao }, 'Local salvo deste pedido. Arraste o pino se precisar ajustar.');
   estado.clienteVinculado = p.codigoCliente != null ? p.codigoCliente : null;
   atualizarVinculo();
   form.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -865,7 +892,7 @@ function vincularCliente(c) {
   campos.cliente.value = c.nome;
   campos.endereco.value = c.endereco;
   if (c.lat != null) {
-    seletorPedido.mostrar({ lat: c.lat, lng: c.lng }, `Endereço salvo do cliente ${codigoTexto(c.codigo)}.`);
+    seletorPedido.mostrar({ lat: c.lat, lng: c.lng, precisao: c.precisao }, `Endereço salvo do cliente ${codigoTexto(c.codigo)}.`);
   } else {
     estado.enderecoEscolhido = null;
     seletorPedido.limpar();
@@ -890,14 +917,17 @@ $('#f-desvincular').addEventListener('click', () => {
 function codigoParaPedido(nome, endereco, local) {
   if (estado.clienteVinculado != null) {
     const c = clientePorCodigo(estado.clienteVinculado);
-    if (c && c.lat == null && local) { c.lat = local.lat; c.lng = local.lng; salvarClientes(); }
+    // Cliente sem local (ou com local só aproximado) ganha o local confirmado neste pedido.
+    if (c && local && (c.lat == null || (c.precisao === 'aproximado' && local.precisao && local.precisao !== 'aproximado'))) {
+      c.lat = local.lat; c.lng = local.lng; c.precisao = local.precisao || null; salvarClientes();
+    }
     return { codigo: estado.clienteVinculado, novo: false };
   }
   if (!$('#f-salvar-agenda').checked) return { codigo: null, novo: false };
   // Mesmo nome e mesmo endereço de alguém já cadastrado? Usa o código dele (não duplica).
   const igual = estado.clientes.find((c) => semAcento(c.nome) === semAcento(nome) && semAcento(c.endereco) === semAcento(endereco));
   if (igual) return { codigo: igual.codigo, novo: false };
-  const c = criarCliente({ nome, endereco, lat: local ? local.lat : null, lng: local ? local.lng : null });
+  const c = criarCliente({ nome, endereco, lat: local ? local.lat : null, lng: local ? local.lng : null, precisao: local ? local.precisao || null : null });
   return { codigo: c.codigo, novo: true };
 }
 
@@ -921,7 +951,7 @@ function abrirFormCliente(c) {
     $('#k-endereco').value = c.endereco;
     $('#k-telefone').value = c.telefone || '';
     $('#k-referencia').value = c.referencia || '';
-    if (c.lat != null) seletorCliente.mostrar({ lat: c.lat, lng: c.lng }, 'Local salvo deste cliente. Arraste o pino se precisar ajustar.');
+    if (c.lat != null) seletorCliente.mostrar({ lat: c.lat, lng: c.lng, precisao: c.precisao }, 'Local salvo deste cliente. Arraste o pino se precisar ajustar.');
   }
   formCliente.hidden = false;
   formCliente.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -961,7 +991,7 @@ formCliente.addEventListener('submit', async (e) => {
   $('#k-erro').textContent = '';
   const dados = {
     nome, endereco,
-    lat: localCliente.lat, lng: localCliente.lng,
+    lat: localCliente.lat, lng: localCliente.lng, precisao: localCliente.precisao || null,
     telefone: $('#k-telefone').value.trim(),
     referencia: $('#k-referencia').value.trim()
   };
@@ -1153,17 +1183,38 @@ document.addEventListener('click', (e) => {
 
 // ================= 5. ROTA =================
 /*
-  A melhor ordem das paradas é calculada pelo OSRM (serviço "trip"), um
-  roteador gratuito que usa as ruas do OpenStreetMap. Tentamos primeiro o
-  servidor público da FOSSGIS e, se ele não responder, o servidor de
-  demonstração do projeto OSRM. Se nenhum responder, o app ainda estima a
-  ordem sozinho, em linha reta (plano B), para não deixar ninguém na mão.
+  Como a melhor rota é calculada (tudo com dados reais de mapa, sem valores fixos):
+
+  1. MATRIZ REAL: o OSRM (roteador gratuito que usa as ruas do OpenStreetMap)
+     devolve a distância em metros e o tempo em segundos, PELAS RUAS, de cada
+     ponto para cada outro ponto (saída, todas as entregas e a volta).
+     Respeita mão de via, conversões proibidas e o tipo de cada rua.
+
+  2. OTIMIZAÇÃO: com a matriz em mãos, o app procura a melhor ordem:
+     - até 15 entregas: testa TODAS as ordens possíveis de forma inteligente
+       (método exato de Held-Karp), então a resposta é a melhor que existe;
+     - acima disso: parte de várias ordens iniciais e vai melhorando
+       (trocas "2-opt" e mudança de blocos "Or-opt") até não haver ganho.
+
+  3. COMPARAÇÃO: calcula três opções e deixa escolher:
+     - Menor distância (= menos combustível, porque o gasto é proporcional aos km);
+     - Menor tempo;
+     - Equilibrada (melhor soma de km e tempo, cada um comparado ao seu melhor valor).
+     Também compara com a ordem em que os pedidos foram cadastrados.
+
+  4. TRAÇADO FINAL: pede ao OSRM o caminho completo na ordem escolhida,
+     com a distância e o tempo de cada trecho.
+
+  Limite honesto: o OSRM gratuito calcula o tempo pelas velocidades típicas de
+  cada rua, mas NÃO tem trânsito em tempo real.
 */
 const LIMITE_PARADAS = 40;
+const LIMITE_EXATO = 15;
 const SERVIDORES_ROTA = [
   'https://routing.openstreetmap.de/routed-car',
   'https://router.project-osrm.org'
 ];
+const NOMES_OPCAO = { equilibrada: 'Equilibrada', distancia: 'Menor distância', tempo: 'Menor tempo' };
 
 function rotaDesatualizada() {
   const r = estado.rota;
@@ -1183,20 +1234,18 @@ function distanciaReta(a, b) {
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 
-// Pede ao OSRM a melhor ordem. pontos[0] é sempre a partida.
-// voltarAoInicio = true: termina onde começou. false: termina no último ponto.
-async function pedirRotaOsrm(pontos, voltarAoInicio) {
-  const coords = pontos.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
-  const opcoes = voltarAoInicio ? 'roundtrip=true&source=first' : 'roundtrip=false&source=first&destination=last';
+const coordsOsrm = (pontos) => pontos.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
+
+// Faz uma consulta ao OSRM, tentando o servidor reserva se o primeiro falhar.
+async function consultarOsrm(caminho) {
   let ultimoErro = null;
   for (const servidor of SERVIDORES_ROTA) {
     try {
-      const resp = await fetch(`${servidor}/trip/v1/driving/${coords}?${opcoes}&overview=full&geometries=geojson`);
+      const resp = await fetch(servidor + caminho);
       const dados = await resp.json().catch(() => null);
       if (!resp.ok || !dados || dados.code !== 'Ok') {
         throw new Error((dados && (dados.message || dados.code)) || 'HTTP ' + resp.status);
       }
-      if (!dados.trips || dados.trips.length !== 1) throw new Error('Algum endereço não tem ligação por ruas com os outros.');
       return dados;
     } catch (e) {
       ultimoErro = e;
@@ -1205,37 +1254,248 @@ async function pedirRotaOsrm(pontos, voltarAoInicio) {
   throw ultimoErro || new Error('Servidor de rotas sem resposta.');
 }
 
-// Plano B: vizinho mais próximo + melhoria "2-opt", tudo em linha reta.
-// Devolve os índices dos pontos na ordem de visita (sem repetir a volta).
-function ordemEstimada(pontos, voltarAoInicio) {
-  const n = pontos.length;
-  const fim = voltarAoInicio ? 0 : n - 1;
-  const livres = new Set([...Array(n).keys()].filter((i) => i !== 0 && i !== fim));
-  let ordem = [0];
-  while (livres.size) {
-    const atual = pontos[ordem[ordem.length - 1]];
-    let melhor = null;
-    let menor = Infinity;
-    livres.forEach((i) => {
-      const d = distanciaReta(atual, pontos[i]);
-      if (d < menor) { menor = d; melhor = i; }
-    });
-    ordem.push(melhor);
-    livres.delete(melhor);
+// ---- 1. Matriz de distâncias e tempos reais ----
+async function matrizReal(pontos, nomes) {
+  const d = await consultarOsrm(`/table/v1/driving/${coordsOsrm(pontos)}?annotations=duration,distance`);
+  if (!d.distances || !d.durations) throw new Error('O servidor de rotas não devolveu as distâncias.');
+  // Ponto sem caminho por ruas (pino no meio do mar, numa ilha, etc.)
+  // Conta, para cada ponto, com quantos outros não há caminho; o "isolado" é o que falha com a maioria.
+  const falhas = pontos.map(() => 0);
+  for (let i = 0; i < pontos.length; i++) {
+    for (let j = 0; j < pontos.length; j++) {
+      if (i !== j && (d.distances[i][j] == null || d.durations[i][j] == null)) { falhas[i]++; falhas[j]++; }
+    }
   }
-  ordem.push(fim);
-  const custo = (o) => o.reduce((s, _, k) => (k ? s + distanciaReta(pontos[o[k - 1]], pontos[o[k]]) : 0), 0);
-  let melhorou = true;
-  while (melhorou) {
-    melhorou = false;
-    for (let i = 1; i < ordem.length - 2; i++) {
-      for (let j = i + 1; j < ordem.length - 1; j++) {
-        const nova = ordem.slice(0, i).concat(ordem.slice(i, j + 1).reverse(), ordem.slice(j + 1));
-        if (custo(nova) + 1 < custo(ordem)) { ordem = nova; melhorou = true; }
+  if (falhas.some((f) => f > 0)) {
+    const maior = Math.max(...falhas);
+    const quem = [...new Set(pontos.map((_, i) => i).filter((i) => falhas[i] === maior).map((i) => nomes[i]))].join(', ');
+    const erro = new Error(`Não existe caminho por ruas até: ${quem}. Confira o pino desse endereço.`);
+    erro.semCaminho = true;
+    throw erro;
+  }
+  return { distancias: d.distances, tempos: d.durations, real: true };
+}
+
+// Plano B (servidor fora do ar): matriz estimada em linha reta, claramente marcada como estimativa.
+function matrizEstimada(pontos) {
+  const distancias = pontos.map((a) => pontos.map((b) => distanciaReta(a, b) * 1.3)); // ruas não são retas
+  const tempos = distancias.map((linha) => linha.map((m) => m / 7)); // ~25 km/h na cidade
+  return { distancias, tempos, real: false };
+}
+
+// ---- 2. Otimização da ordem ----
+// custo[i][j]: custo de ir do ponto i ao j. Ponto 0 = partida; "fim" = índice do ponto final.
+function custoTotal(custo, ordem, fim) {
+  let soma = 0;
+  let anterior = 0;
+  ordem.forEach((p) => { soma += custo[anterior][p]; anterior = p; });
+  return soma + custo[anterior][fim];
+}
+
+function melhorOrdem(custo, paradas, fim) {
+  if (paradas.length <= 1) return paradas.slice();
+  return paradas.length <= LIMITE_EXATO ? ordemExata(custo, paradas, fim) : ordemHeuristica(custo, paradas, fim);
+}
+
+// Método exato (Held-Karp): melhor[conjunto visitado][última parada] = menor custo até ali.
+function ordemExata(custo, paradas, fim) {
+  const n = paradas.length;
+  const total = 1 << n;
+  const melhor = new Float64Array(total * n).fill(Infinity);
+  const veioDe = new Int8Array(total * n).fill(-1);
+  for (let j = 0; j < n; j++) melhor[(1 << j) * n + j] = custo[0][paradas[j]];
+  for (let conj = 1; conj < total; conj++) {
+    for (let j = 0; j < n; j++) {
+      if (!(conj & (1 << j))) continue;
+      const atual = melhor[conj * n + j];
+      if (atual === Infinity) continue;
+      for (let k = 0; k < n; k++) {
+        if (conj & (1 << k)) continue;
+        const novoConj = conj | (1 << k);
+        const valor = atual + custo[paradas[j]][paradas[k]];
+        if (valor < melhor[novoConj * n + k]) {
+          melhor[novoConj * n + k] = valor;
+          veioDe[novoConj * n + k] = j;
+        }
       }
     }
   }
-  return voltarAoInicio ? ordem.slice(0, -1) : ordem;
+  const todos = total - 1;
+  let menor = Infinity;
+  let ultima = 0;
+  for (let j = 0; j < n; j++) {
+    const valor = melhor[todos * n + j] + custo[paradas[j]][fim];
+    if (valor < menor) { menor = valor; ultima = j; }
+  }
+  const ordem = [];
+  let conj = todos;
+  let j = ultima;
+  while (j !== -1) {
+    ordem.push(paradas[j]);
+    const anterior = veioDe[conj * n + j];
+    conj &= ~(1 << j);
+    j = anterior;
+  }
+  return ordem.reverse();
+}
+
+// Muitas paradas: começa de cada parada possível com "vizinho mais próximo" e refina.
+function ordemHeuristica(custo, paradas, fim) {
+  let melhor = null;
+  let menor = Infinity;
+  paradas.forEach((inicio) => {
+    const restantes = new Set(paradas);
+    restantes.delete(inicio);
+    const ordem = [inicio];
+    while (restantes.size) {
+      const ultima = ordem[ordem.length - 1];
+      let proxima = null;
+      let menorPasso = Infinity;
+      restantes.forEach((p) => { if (custo[ultima][p] < menorPasso) { menorPasso = custo[ultima][p]; proxima = p; } });
+      ordem.push(proxima);
+      restantes.delete(proxima);
+    }
+    const refinada = refinar(custo, ordem, fim);
+    const valor = custoTotal(custo, refinada, fim);
+    if (valor < menor) { menor = valor; melhor = refinada; }
+  });
+  return melhor;
+}
+
+// Melhorias locais até não haver ganho: inverter um trecho (2-opt) e mudar blocos de 1 a 3 paradas de lugar (Or-opt).
+function refinar(custo, ordemInicial, fim) {
+  let ordem = ordemInicial.slice();
+  let valor = custoTotal(custo, ordem, fim);
+  let melhorou = true;
+  while (melhorou) {
+    melhorou = false;
+    for (let i = 0; i < ordem.length - 1; i++) {
+      for (let j = i + 1; j < ordem.length; j++) {
+        const nova = ordem.slice(0, i).concat(ordem.slice(i, j + 1).reverse(), ordem.slice(j + 1));
+        const v = custoTotal(custo, nova, fim);
+        if (v < valor - 1e-9) { ordem = nova; valor = v; melhorou = true; }
+      }
+    }
+    for (let tam = 1; tam <= 3; tam++) {
+      for (let i = 0; i + tam <= ordem.length; i++) {
+        const bloco = ordem.slice(i, i + tam);
+        const resto = ordem.slice(0, i).concat(ordem.slice(i + tam));
+        for (let k = 0; k <= resto.length; k++) {
+          if (k === i) continue;
+          const nova = resto.slice(0, k).concat(bloco, resto.slice(k));
+          const v = custoTotal(custo, nova, fim);
+          if (v < valor - 1e-9) { ordem = nova; valor = v; melhorou = true; }
+        }
+      }
+    }
+  }
+  return ordem;
+}
+
+// ---- 3. Comparação de opções ----
+function trechosDaOrdem(matriz, ordem, fim) {
+  const seq = [0, ...ordem, fim];
+  const trechos = [];
+  for (let k = 1; k < seq.length; k++) {
+    trechos.push({ distanciaM: matriz.distancias[seq[k - 1]][seq[k]], duracaoMs: matriz.tempos[seq[k - 1]][seq[k]] * 1000 });
+  }
+  return trechos;
+}
+
+function planejarOpcoes(matriz, paradas, fim) {
+  const D = matriz.distancias;
+  const T = matriz.tempos;
+  const medir = (ordem) => ({ ordem, distanciaM: custoTotal(D, ordem, fim), duracaoMs: custoTotal(T, ordem, fim) * 1000 });
+
+  let porDistancia = melhorOrdem(D, paradas, fim);
+  let porTempo = melhorOrdem(T, paradas, fim);
+  const dMin = custoTotal(D, porDistancia, fim) || 1;
+  const tMin = custoTotal(T, porTempo, fim) || 1;
+  // Equilibrada: cada trecho vale (km / menor km possível) + (tempo / menor tempo possível).
+  const E = D.map((linha, i) => linha.map((d, j) => d / dMin + T[i][j] / tMin));
+  const equilibrada = melhorOrdem(E, paradas, fim);
+
+  // Garantia: "menor distância" é mesmo a de menos km entre todas, e "menor tempo" a mais rápida.
+  const todas = [porDistancia, porTempo, equilibrada];
+  porDistancia = todas.reduce((a, b) => (custoTotal(D, b, fim) < custoTotal(D, a, fim) ? b : a));
+  porTempo = todas.reduce((a, b) => (custoTotal(T, b, fim) < custoTotal(T, a, fim) ? b : a));
+
+  const candidatas = [
+    { id: 'equilibrada', ...medir(equilibrada) },
+    { id: 'distancia', ...medir(porDistancia) },
+    { id: 'tempo', ...medir(porTempo) }
+  ];
+  // Opções com a mesma ordem viram uma só (ex.: a mais curta também é a mais rápida).
+  const opcoes = [];
+  candidatas.forEach((c) => {
+    const igual = opcoes.find((o) => o.ordem.join() === c.ordem.join());
+    if (igual) igual.ids.push(c.id);
+    else opcoes.push({ ids: [c.id], ordem: c.ordem, distanciaM: c.distanciaM, duracaoMs: c.duracaoMs, trechos: trechosDaOrdem(matriz, c.ordem, fim) });
+  });
+  return { opcoes, cadastro: medir(paradas.slice()) };
+}
+
+// ---- 4. Traçado final pelas ruas ----
+async function tracarRota(pontosOrdenados) {
+  const d = await consultarOsrm(`/route/v1/driving/${coordsOsrm(pontosOrdenados)}?overview=full&geometries=geojson&continue_straight=false`);
+  const r = d.routes[0];
+  let caminho = r.geometry.coordinates.map(([lng, lat]) => ({ lat, lng }));
+  if (caminho.length > 1500) { // guarda menos pontos para não lotar a memória
+    const passo = Math.ceil(caminho.length / 1500);
+    caminho = caminho.filter((_, i) => i % passo === 0 || i === caminho.length - 1);
+  }
+  return {
+    trechos: r.legs.map((l) => ({ distanciaM: l.distance, duracaoMs: l.duration * 1000 })),
+    distanciaM: r.distance,
+    duracaoMs: r.duration * 1000,
+    caminho
+  };
+}
+
+// ---- Conferência dos pontos (o que pode distorcer os km) ----
+function conferirPontos(origem, base, paradas, usarGps) {
+  const avisos = [];
+  const kmTxt = (m) => km(m);
+  if (estado.config.basePrecisao === 'aproximado') {
+    avisos.push('O ponto de saída foi marcado com localização imprecisa. Confira o pino em Ajustes: um ponto errado soma quilômetros em toda rota.');
+  }
+  if (paradas.length) {
+    const maisPerto = Math.min(...paradas.map((p) => distanciaReta(base, p)));
+    if (maisPerto > 10000) {
+      avisos.push(`O ponto de saída está a ${kmTxt(maisPerto)} em linha reta da entrega mais próxima. Se isso não estiver certo, confira o pino em Ajustes: a ida e a volta até ele entram em toda rota.`);
+    }
+  }
+  if (usarGps && origem.precisaoM > 150) {
+    avisos.push(`Sua localização atual veio com margem de erro de ${kmTxt(origem.precisaoM)}. O primeiro trecho pode não estar exato.`);
+  }
+  const aproximados = paradas.filter((p) => p.precisao === 'aproximado');
+  if (aproximados.length) {
+    avisos.push(`Endereço achado só pelo bairro ou cidade: ${aproximados.map((p) => p.cliente).join(', ')}. Edite o pedido e arraste o pino até a casa.`);
+  }
+  const mesmos = [];
+  for (let i = 0; i < paradas.length; i++) {
+    for (let j = i + 1; j < paradas.length; j++) {
+      const a = paradas[i];
+      const b = paradas[j];
+      if (distanciaReta(a, b) < 20 && semAcento(a.endereco) !== semAcento(b.endereco)) mesmos.push(`${a.cliente} e ${b.cliente}`);
+    }
+  }
+  if (mesmos.length) {
+    avisos.push(`Endereços diferentes no mesmo ponto do mapa: ${mesmos.join('; ')}. Provavelmente um deles não foi encontrado com precisão.`);
+  }
+  return avisos;
+}
+
+// Trechos com volta enorme (pino do outro lado de avenida, rio ou bairro errado).
+function conferirTrechos(pontosOrdenados, trechos, nomes) {
+  const avisos = [];
+  trechos.forEach((t, k) => {
+    const reta = distanciaReta(pontosOrdenados[k], pontosOrdenados[k + 1]);
+    if (reta > 300 && t.distanciaM / reta > 3.5) {
+      avisos.push(`O trecho até ${nomes[k + 1]} tem ${km(t.distanciaM)} pelas ruas, mas fica a ${km(reta)} em linha reta. Confira se o pino está do lado certo.`);
+    }
+  });
+  return avisos;
 }
 
 async function calcularRota(usarGps) {
@@ -1269,69 +1529,51 @@ async function calcularRota(usarGps) {
   try {
     const base = { lat: cfg.baseLat, lng: cfg.baseLng };
     const origem = usarGps ? await posicaoAtual() : base;
-    const voltar = !usarGps;
-    // Com GPS: sai de onde você está e termina no ponto de saída.
-    const pontos = usarGps ? [origem, ...paradas, base] : [base, ...paradas];
+    // Pontos: 0 = partida, 1..n = entregas (na ordem de cadastro), último = volta ao ponto de saída.
+    const pontos = [origem, ...paradas.map((p) => ({ lat: p.lat, lng: p.lng })), base];
+    const nomes = [usarGps ? 'sua localização' : 'o ponto de saída', ...paradas.map((p) => p.cliente), 'o ponto de saída'];
+    const fim = pontos.length - 1;
+    const indices = paradas.map((_, i) => i + 1);
 
-    let visita, trechos, distanciaM, duracaoMs, caminho;
-    let aproximada = false;
+    let matriz;
     try {
-      const d = await pedirRotaOsrm(pontos, voltar);
-      const viagem = d.trips[0];
-      // waypoints[i].waypoint_index diz em que posição da viagem o ponto i ficou.
-      visita = d.waypoints
-        .map((w, i) => ({ i, posicao: w.waypoint_index }))
-        .sort((a, b) => a.posicao - b.posicao)
-        .map((x) => x.i);
-      trechos = viagem.legs.map((l) => ({ distanciaM: l.distance, duracaoMs: l.duration * 1000 }));
-      distanciaM = viagem.distance;
-      duracaoMs = viagem.duration * 1000;
-      caminho = viagem.geometry.coordinates.map(([lng, lat]) => ({ lat, lng }));
-    } catch (erroServidor) {
-      console.warn('Servidor de rotas indisponível, usando estimativa:', erroServidor);
-      visita = ordemEstimada(pontos, voltar);
-      const sequencia = voltar ? [...visita, 0] : visita;
-      trechos = [];
-      for (let k = 1; k < sequencia.length; k++) {
-        const m = distanciaReta(pontos[sequencia[k - 1]], pontos[sequencia[k]]) * 1.3; // ruas não são retas
-        trechos.push({ distanciaM: m, duracaoMs: (m / 7) * 1000 }); // ~25 km/h na cidade
-      }
-      distanciaM = trechos.reduce((s, t) => s + t.distanciaM, 0);
-      duracaoMs = trechos.reduce((s, t) => s + t.duracaoMs, 0);
-      caminho = sequencia.map((i) => pontos[i]);
-      aproximada = true;
+      botao.textContent = 'Medindo as ruas…';
+      matriz = await matrizReal(pontos, nomes);
+    } catch (e) {
+      if (e.semCaminho) throw e;
+      console.warn('Servidor de rotas indisponível, usando estimativa:', e);
+      matriz = matrizEstimada(pontos);
     }
 
-    // Tira da sequência a partida (índice 0) e, no modo GPS, o ponto final (ponto de saída).
-    const ultimoIndice = pontos.length - 1;
-    const ordenadas = visita
-      .filter((i) => i !== 0 && !(usarGps && i === ultimoIndice))
-      .map((i) => paradas[i - 1]);
-
-    if (caminho.length > 1500) { // guarda menos pontos para não lotar a memória
-      const passo = Math.ceil(caminho.length / 1500);
-      caminho = caminho.filter((_, i) => i % passo === 0 || i === caminho.length - 1);
-    }
+    botao.textContent = 'Comparando rotas…';
+    const plano = planejarOpcoes(matriz, indices, fim);
+    const avisosPontos = conferirPontos(origem, base, paradas, usarGps);
 
     estado.rota = {
-      ordem: ordenadas.map((p) => p.id),
-      trechos,
-      distanciaM,
-      duracaoMs,
-      caminho,
-      origemPos: origem,
+      opcoes: plano.opcoes.map((o) => ({
+        ids: o.ids,
+        ordem: o.ordem.map((i) => paradas[i - 1].id),
+        distanciaM: o.distanciaM,
+        duracaoMs: o.duracaoMs,
+        trechos: o.trechos
+      })),
+      cadastro: { distanciaM: plano.cadastro.distanciaM, duracaoMs: plano.cadastro.duracaoMs },
+      opcao: 0,
+      origemPos: { lat: origem.lat, lng: origem.lng },
       destinoPos: base,
       origemTexto: usarGps ? 'Sua localização' : (cfg.base || 'Ponto de saída'),
       destinoTexto: cfg.base || 'Ponto de saída',
       calculadaEm: new Date().toISOString(),
       alterada: false,
-      aproximada
+      aproximada: !matriz.real,
+      avisosPontos
     };
-    salvarRota();
-    renderizarTudo();
-    await desenharRotaNoMapa();
-    if (aproximada) avisar('O servidor de rotas não respondeu. Fiz uma ordem estimada em linha reta; tente calcular de novo mais tarde.', 'erro');
-    else avisar('Rota calculada! Siga a ordem numerada.', 'ok');
+    // A opção mostrada primeiro é a equilibrada.
+    estado.rota.opcao = Math.max(0, estado.rota.opcoes.findIndex((o) => o.ids.includes('equilibrada')));
+    botao.textContent = 'Traçando o caminho…';
+    await aplicarOpcao(estado.rota.opcao, false);
+    if (!matriz.real) avisar('O servidor de rotas não respondeu. Fiz uma ordem estimada em linha reta; tente calcular de novo mais tarde.', 'erro');
+    else avisar('Rota calculada com as distâncias reais das ruas.', 'ok');
   } catch (e) {
     console.error(e);
     avisar('Não consegui calcular a rota: ' + (e.message || e), 'erro');
@@ -1341,8 +1583,54 @@ async function calcularRota(usarGps) {
   }
 }
 
+// Usa uma das opções comparadas: busca o caminho pelas ruas e atualiza a tela.
+async function aplicarOpcao(indice, avisarTroca = true) {
+  const r = estado.rota;
+  const op = r && r.opcoes && r.opcoes[indice];
+  if (!op) return;
+  r.opcao = indice;
+  r.ordem = op.ordem.slice();
+  const paradas = op.ordem.map(pedidoPorId).filter(Boolean);
+  const pontos = [r.origemPos, ...paradas.map((p) => ({ lat: p.lat, lng: p.lng })), r.destinoPos];
+  // Começa com os números da matriz; o traçado pelas ruas confirma e desenha o caminho.
+  r.trechos = op.trechos;
+  r.distanciaM = op.distanciaM;
+  r.duracaoMs = op.duracaoMs;
+  r.caminho = pontos;
+  r.tracado = false;
+  if (!r.aproximada) {
+    try {
+      const t = await tracarRota(pontos);
+      Object.assign(r, t, { tracado: true });
+    } catch (e) {
+      console.warn('Não consegui traçar o caminho pelas ruas:', e);
+    }
+  }
+  r.avisosTrechos = r.aproximada ? [] : conferirTrechos(pontos, r.trechos, [r.origemTexto, ...paradas.map((p) => p.cliente), r.destinoTexto]);
+  salvarRota();
+  renderizarTudo();
+  await desenharRotaNoMapa();
+  if (avisarTroca) avisar(`Opção escolhida: ${nomeDaOpcao(op).titulo}.`, 'ok');
+}
+
+function nomeDaOpcao(op) {
+  const ids = op.ids;
+  if (ids.includes('distancia') && ids.includes('tempo')) {
+    return { titulo: 'Melhor rota', sub: 'é ao mesmo tempo a mais curta e a mais rápida' };
+  }
+  const titulo = ids.map((id) => NOMES_OPCAO[id]).join(' + ');
+  const sub = ids.includes('distancia') ? 'menos km e menos combustível'
+    : ids.includes('tempo') ? 'chega mais rápido'
+      : 'melhor soma de distância e tempo';
+  return { titulo, sub };
+}
+
 $('#btn-calcular').addEventListener('click', () => calcularRota(false));
 $('#btn-recalcular-gps').addEventListener('click', () => calcularRota(true));
+$('#rota-opcoes').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-opcao]');
+  if (b && estado.rota && Number(b.dataset.opcao) !== estado.rota.opcao) aplicarOpcao(Number(b.dataset.opcao));
+});
 
 // Links para navegar com os apps que já estão no celular (gratuitos, sem chave).
 const linkGoogleMaps = (p) => `https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=${p.lat},${p.lng}`;
@@ -1356,11 +1644,16 @@ function linkRotaCompleta(ids) {
     '&waypoints=' + encodeURIComponent(pontos.join('|'));
 }
 
+// Diferença com sinal: "+1,2 km", "−3 min"
+const diferenca = (v, fmt) => (Math.abs(v) < 1 ? 'igual' : (v > 0 ? '+' : '−') + fmt(Math.abs(v)));
+
 function renderizarRota() {
   const r = estado.rota;
   const lista = $('#lista-rota');
   const aviso = $('#rota-aviso');
   const numeros = $('#rota-numeros');
+  const opcoesEl = $('#rota-opcoes');
+  const economia = $('#rota-economia');
   const link = $('#link-rota-completa');
   const nPend = pendentes().length;
 
@@ -1370,23 +1663,63 @@ function renderizarRota() {
       <div class="numero"><b>${dinheiro(pendentes().reduce((s, p) => s + p.valor, 0))}</b><span>a receber</span></div>`;
     aviso.hidden = true;
     link.hidden = true;
+    opcoesEl.innerHTML = '';
+    economia.textContent = '';
     lista.innerHTML = nPend
-      ? '<li class="vazio">Toque em <b>Calcular melhor rota</b> para o app organizar a ordem das entregas.</li>'
+      ? '<li class="vazio">Toque em <b>Calcular melhor rota</b> para o app medir as ruas e organizar a ordem das entregas.</li>'
       : '<li class="vazio">Cadastre pedidos na aba Pedidos para montar a rota.</li>';
     return;
   }
 
+  const t = r.trechos || [];
   const idsRota = r.ordem.filter((id) => pedidoPorId(id));
   const faltam = idsRota.filter((id) => pedidoPorId(id).status === 'pendente');
+  // Quilômetros já feitos: trechos até a última entrega marcada como feita (na ordem da rota).
+  let ultimaFeita = -1;
+  r.ordem.forEach((id, i) => { const p = pedidoPorId(id); if (p && p.status === 'entregue') ultimaFeita = i; });
+  const feitoM = t.slice(0, ultimaFeita + 1).reduce((s, x) => s + x.distanciaM, 0);
+  const til = r.aproximada ? '~' : '';
   numeros.innerHTML = `
     <div class="numero"><b>${faltam.length} de ${idsRota.length}</b><span>paradas a fazer</span></div>
-    <div class="numero"><b>${r.aproximada ? '~' : ''}${km(r.distanciaM)}</b><span>distância total</span></div>
-    <div class="numero"><b>${r.aproximada ? '~' : ''}${duracao(r.duracaoMs)}</b><span>tempo dirigindo</span></div>`;
+    <div class="numero"><b>${til}${km(r.distanciaM)}</b><span>distância total, com a volta</span></div>
+    <div class="numero"><b>${til}${duracao(r.duracaoMs)}</b><span>tempo dirigindo</span></div>
+    <div class="numero"><b>${til}${km(Math.max(0, r.distanciaM - feitoM))}</b><span>faltam percorrer</span></div>`;
+
+  // Opções comparadas
+  const opcoes = r.opcoes || [];
+  const atual = opcoes[r.opcao] || null;
+  opcoesEl.innerHTML = opcoes.length ? `
+    <p class="opcoes-titulo">${opcoes.length > 1 ? 'Compare e escolha:' : 'Rotas comparadas: a mais curta também é a mais rápida.'}</p>
+    ${opcoes.map((o, i) => {
+      const n = nomeDaOpcao(o);
+      const difs = atual && i !== r.opcao
+        ? `<small>${diferenca(o.distanciaM - atual.distanciaM, km)} · ${diferenca(o.duracaoMs - atual.duracaoMs, duracao)} em relação à escolhida</small>`
+        : `<small>${opcoes.length > 1 ? 'opção em uso' : 'testadas todas as ordens possíveis'}</small>`;
+      return `<button type="button" class="opcao ${i === r.opcao ? 'ativa' : ''}" data-opcao="${i}" aria-pressed="${i === r.opcao}">
+        <b>${esc(n.titulo)}</b><span>${esc(n.sub)}</span>
+        <strong>${til}${km(o.distanciaM)} · ${til}${duracao(o.duracaoMs)}</strong>${difs}</button>`;
+    }).join('')}` : '';
+
+  // Economia em relação à ordem de cadastro
+  if (r.cadastro && atual && !r.aproximada) {
+    const menosKm = r.cadastro.distanciaM - atual.distanciaM;
+    const menosTempo = r.cadastro.duracaoMs - atual.duracaoMs;
+    const ganhos = [];
+    if (menosKm >= 100) ganhos.push(`${km(menosKm)} a menos`);
+    if (menosTempo >= 60000) ganhos.push(`${duracao(menosTempo)} a menos`);
+    economia.textContent = ganhos.length
+      ? `Comparado com a ordem em que os pedidos foram cadastrados (${km(r.cadastro.distanciaM)}, ${duracao(r.cadastro.duracaoMs)}): ${ganhos.join(' e ')}.`
+      : 'A ordem de cadastro já era praticamente a melhor possível.';
+  } else {
+    economia.textContent = '';
+  }
 
   const avisos = [];
-  if (rotaDesatualizada()) avisos.push('Os pedidos mudaram depois do cálculo. Toque em "Calcular melhor rota" para atualizar a ordem.');
-  if (r.aproximada) avisos.push('Ordem estimada em linha reta porque o servidor de rotas não respondeu. Calcule de novo quando puder.');
-  aviso.textContent = avisos.join(' ');
+  if (rotaDesatualizada()) avisos.push('Os pedidos mudaram depois do cálculo. Toque em "Calcular melhor rota" para atualizar.');
+  if (r.aproximada) avisos.push('Estimativa em linha reta: o servidor de rotas não respondeu. Calcule de novo quando puder para ter os km reais.');
+  else if (!r.tracado) avisos.push('Ordem e quilômetros calculados pelas ruas, mas o desenho do caminho não carregou; o mapa mostra linhas retas.');
+  avisos.push(...(r.avisosPontos || []), ...(r.avisosTrechos || []));
+  aviso.innerHTML = avisos.map((a) => `<p>${esc(a)}</p>`).join('');
   aviso.hidden = !avisos.length;
 
   // O link com todas as paradas funciona bem até 9 paradas no app do Google Maps.
@@ -1397,7 +1730,7 @@ function renderizarRota() {
     link.hidden = true;
   }
 
-  const t = r.trechos || [];
+  let acumulado = 0;
   const itens = [];
   itens.push(`
     <li class="parada base">
@@ -1407,7 +1740,11 @@ function renderizarRota() {
   r.ordem.forEach((id, i) => {
     const p = pedidoPorId(id);
     if (!p) return;
-    const trecho = t[i] ? `<p class="trecho">${km(t[i].distanciaM)} · ${duracao(t[i].duracaoMs)} desde a parada anterior</p>` : '';
+    let trecho = '';
+    if (t[i]) {
+      acumulado += t[i].distanciaM;
+      trecho = `<p class="trecho"><b>${til}${km(t[i].distanciaM)}</b> · ${til}${duracao(t[i].duracaoMs)} desde a parada anterior · total até aqui ${til}${km(acumulado)}</p>`;
+    }
     const navegar = p.lat != null
       ? `<a class="btn pequeno" href="${esc(linkGoogleMaps(p))}" target="_blank" rel="noopener">Maps</a>
          <a class="btn pequeno" href="${esc(linkWaze(p))}" target="_blank" rel="noopener">Waze</a>`
@@ -1428,11 +1765,12 @@ function renderizarRota() {
       </li>`);
   });
   const ultimo = t[r.ordem.length];
+  if (ultimo) acumulado += ultimo.distanciaM;
   itens.push(`
     <li class="parada base">
       <div class="bolinha">S</div>
       <div class="item">
-        ${ultimo ? `<p class="trecho">${km(ultimo.distanciaM)} · ${duracao(ultimo.duracaoMs)} de volta</p>` : ''}
+        ${ultimo ? `<p class="trecho"><b>${til}${km(ultimo.distanciaM)}</b> · ${til}${duracao(ultimo.duracaoMs)} de volta · total ${til}${km(acumulado)}</p>` : ''}
         <span class="item-nome">Volta</span><p class="item-end">${esc(r.destinoTexto)}</p>
       </div>
     </li>`);
@@ -1799,7 +2137,14 @@ async function gerarPdf(dia) {
       const porId = Object.fromEntries(dia.pedidos.map((p) => [p.id, p]));
       titulo('Rota planejada pelo app');
       y -= 4;
-      escrever(`Calculada às ${hora(r.calculadaEm)} · ${km(r.distanciaM)} · ${duracao(r.duracaoMs)} dirigindo` + (r.aproximada ? ' (estimativa em linha reta)' : ''), M, y, { tam: 9, cor: cinza });
+      const opPdf = r.opcoes && r.opcoes[r.opcao];
+    escrever(`Calculada às ${hora(r.calculadaEm)} · ${km(r.distanciaM)} · ${duracao(r.duracaoMs)} dirigindo` +
+      (opPdf ? ` · opção: ${nomeDaOpcao(opPdf).titulo}` : '') +
+      (r.aproximada ? ' (estimativa em linha reta)' : ' (distâncias reais pelas ruas)'), M, y, { tam: 9, cor: cinza });
+    if (opPdf && r.cadastro && !r.aproximada && r.cadastro.distanciaM - opPdf.distanciaM >= 100) {
+      y -= 12;
+      escrever(`Economia em relação à ordem de cadastro: ${km(r.cadastro.distanciaM - opPdf.distanciaM)} e ${duracao(Math.max(0, r.cadastro.duracaoMs - opPdf.duracaoMs))}.`, M, y, { tam: 9, cor: cinza });
+    }
       y -= 6;
       const linhasRota = [['S', 'Saída', r.origemTexto || '', '']];
       r.ordem.forEach((id, i) => {
@@ -1899,13 +2244,15 @@ function preencherAjustes() {
   baseLocal = null;
   seletorBase.limpar();
   if (estado.config.baseLat != null) {
-    seletorBase.mostrar({ lat: estado.config.baseLat, lng: estado.config.baseLng }, 'Ponto de saída salvo. Arraste o pino se precisar ajustar.');
+    seletorBase.mostrar({ lat: estado.config.baseLat, lng: estado.config.baseLng, precisao: estado.config.basePrecisao }, 'Ponto de saída salvo. Arraste o pino se precisar ajustar.');
   }
 }
 
 $('#btn-base-gps').addEventListener('click', async () => {
   try {
     const pos = await posicaoAtual();
+    // GPS de celular costuma acertar em poucos metros; computador pode errar por quilômetros.
+    pos.precisao = pos.precisaoM > 100 ? 'aproximado' : 'gps';
     if (!$('#c-base').value.trim()) $('#c-base').value = 'Minha casa';
     seletorBase.mostrar(pos, 'Localização atual capturada. Toque em Salvar configurações.');
   } catch (e) {
@@ -1928,6 +2275,7 @@ formConfig.addEventListener('submit', async (e) => {
   estado.config.base = base || 'Ponto de saída';
   estado.config.baseLat = pos.lat;
   estado.config.baseLng = pos.lng;
+  estado.config.basePrecisao = pos.precisao || null;
   salvarConfig();
   if (mudou && estado.rota) { estado.rota.alterada = true; salvarRota(); renderizarRota(); }
   avisar('Configurações salvas.', 'ok');

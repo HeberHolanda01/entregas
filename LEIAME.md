@@ -84,7 +84,14 @@ Toda vez que mudar um arquivo, envie de novo e **aumente a versão** no começo 
 - **Descobrir o código de alguém:** na aba **Clientes**, digite o nome (aparece o código) ou o código (aparece a ficha). O botão **Lista de clientes em PDF** gera a lista completa com todos os códigos, para imprimir ou guardar.
 - O código aparece no pedido, na rota e no relatório em PDF (ex.: "002 - Maria Souza"). Cada cliente mostra também o **último pedido** e tem botões **Novo pedido**, **Maps** e **Waze**.
 
-2. **Rota:** toque em **Calcular melhor rota**. As paradas aparecem numeradas na melhor ordem.
+2. **Rota:** toque em **Calcular melhor rota**. O cálculo usa dados reais de mapa, sem nenhum valor fixo:
+   - **Matriz real:** o OSRM mede, pelas ruas (respeitando mão de via e conversões), a distância e o tempo de cada ponto para cada outro: saída, todas as entregas e a volta.
+   - **Otimização:** até 15 entregas, o app testa todas as ordens possíveis de forma inteligente (método exato) e acha a melhor que existe. Acima disso, usa heurísticas de melhoria (2-opt e Or-opt), que nos testes ficaram em média a 0,1% do ótimo.
+   - **Comparação:** mostra as opções **Menor distância** (menos km = menos combustível), **Menor tempo** e **Equilibrada** (melhor soma de distância e tempo). Quando a mais curta também é a mais rápida, aparece **Melhor rota**. Toque numa opção para usá-la.
+   - **Trechos e totais:** cada parada mostra os km e o tempo desde a anterior e o total acumulado. O topo mostra a distância total com a volta, o tempo dirigindo e quanto falta percorrer.
+   - **Economia:** compara com a ordem em que os pedidos foram cadastrados.
+   - **Conferência dos pontos:** o app avisa quando algo pode distorcer os km: ponto de saída longe das entregas ou marcado com localização imprecisa (o GPS de computador costuma errar quilômetros), endereços achados só pelo bairro, pedidos diferentes no mesmo ponto do mapa, ou um trecho que dá uma volta enorme (pino do lado errado da avenida).
+   - **Trânsito:** o OSRM gratuito calcula o tempo pela velocidade típica de cada rua, **sem trânsito em tempo real**. Para considerar trânsito ao vivo, é preciso um serviço com chave (a TomTom tem plano gratuito sem cartão). As paradas aparecem numeradas na melhor ordem.
    - **Maps** e **Waze** abrem a navegação até a parada.
    - **Entregue** registra a entrega com o horário.
    - **Recalcular a partir de onde estou** usa o GPS para reorganizar o que falta, terminando no ponto de saída.
@@ -112,7 +119,8 @@ Quando quiser sincronizar entre aparelhos ou ter login, o caminho natural é tro
 ## 8. Limites conhecidos
 
 - Até **40 paradas** por cálculo. Com mais que isso, o app calcula as 40 primeiras. Depois de entregá-las, é só recalcular.
-- Para mais de 10 paradas, o OSRM usa um método rápido que encontra uma ordem **muito boa**, mas nem sempre a melhor possível.
+- Até 15 paradas a ordem é a melhor possível; acima disso é muito boa, mas sem garantia matemática de ser a melhor.
+- Os tempos não incluem trânsito em tempo real.
 - O botão "Abrir rota completa no Google Maps" aparece só com até 9 paradas, que é o limite dos links do Google Maps. Acima disso, use os botões de cada parada.
 - A busca de endereço é menos precisa que a do Google. Por isso o app sempre mostra o pino para conferir e deixa arrastar.
 - Se um endereço estiver errado ou faltando, qualquer pessoa pode corrigir em **openstreetmap.org/fixthemap**, e a correção vale para todo mundo.
@@ -128,7 +136,7 @@ No `app.js`, procure pelos títulos `=====`:
 3. **Mapas e endereços:** `carregarLeaflet()` carrega o mapa; `buscarEndereco()` consulta o Nominatim (respeitando 1 busca por segundo e guardando resultados repetidos); `criarSeletorEndereco()` monta o campo + Localizar + mini-mapa com pino arrastável; `desenharRotaNoMapa()` desenha a linha e os pinos numerados.
 4. **Pedidos:** a lista de produtos de cada pedido (`adicionarLinhaItem`, `lerItens`), o catálogo de produtos já vendidos (`catalogo`), validação, adicionar, editar, excluir e marcar como entregue. A ficha com rótulos (Cliente, Endereço, Produtos, Obs., Total) é montada em `htmlPedido`.
 4b. **Agenda de clientes:** `criarCliente()` dá o próximo código (`estado.proximoCodigo`, que só cresce); `procurarClientes()` busca por código ou nome sem acento; `vincularCliente()` preenche o pedido a partir do cliente; `codigoParaPedido()` decide, ao salvar, se usa um código existente ou cria um novo.
-5. **Rota:** `calcularRota()` é o coração do app. Ela chama o serviço `trip` do OSRM, que devolve em `waypoint_index` a posição de cada parada na melhor sequência. `ordemEstimada()` é o plano B (vizinho mais próximo + melhoria "2-opt").
+5. **Rota:** `calcularRota()` é o coração do app. `matrizReal()` pede ao OSRM (serviço `table`) os km e tempos entre todos os pontos; `ordemExata()` (Held-Karp) e `ordemHeuristica()` + `refinar()` (2-opt/Or-opt) acham a melhor ordem; `planejarOpcoes()` monta as opções; `tracarRota()` (serviço `route`) traça o caminho final; `conferirPontos()` e `conferirTrechos()` geram os avisos. `matrizEstimada()` é o plano B em linha reta, sempre marcado com "~".
 6. **Relatório:** `gerarPdf()` desenha o PDF com tabelas e quebra de página; finalizar o dia move tudo para o histórico.
 7. **Ajustes e backup:** ponto de saída, exportar e importar.
 8. **Abas e inicialização.**
