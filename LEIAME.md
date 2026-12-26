@@ -79,6 +79,7 @@ Toda vez que mudar um arquivo, envie de novo e **aumente a versão** no começo 
 - **Finalizar o dia:** finaliza só o dia escolhido. As entregas feitas vão para o histórico com o PDF, e as não entregues passam para o dia seguinte.
 
 1. **Pedidos:** escolha a data da entrega, preencha o nome do cliente e, no endereço, toque em **Localizar**.
+   - **O endereço é opcional.** Sem ele, o pedido é salvo e entra no relatório normalmente, mas fica fora do cálculo da rota (a aba Rota avisa quais são).
    - Se aparecerem várias opções, toque na certa.
    - Confira o pino no mapinho. **Se ele não estiver na casa exata, arraste-o.** No Brasil, muitas ruas do OpenStreetMap ainda não têm os números das casas, então o pino pode cair no meio da rua.
    - Não achou? Toque em **Marcar o local no mapa** e toque no ponto da entrega.
@@ -89,7 +90,7 @@ Toda vez que mudar um arquivo, envie de novo e **aumente a versão** no começo 
    - Use **Observação** para recados como "entregar na portaria" ou "troco para R$ 100".
 **Agenda de clientes (códigos):**
 - Todo cliente cadastrado ganha um **código de 3 dígitos** (001, 002, 003...), na ordem de cadastro. Um código excluído **nunca é reaproveitado**, para os relatórios antigos não confundirem pessoas.
-- **Cadastrar:** aba **Clientes → + Novo cliente** (nome, endereço com Localizar, telefone e ponto de referência opcionais). Ou, mais fácil: ao salvar um pedido de alguém novo, deixe marcada a opção **"Salvar este cliente na agenda"**, e ele ganha o próximo código. Se o nome e o endereço forem iguais aos de alguém já cadastrado, o app usa o código existente em vez de duplicar.
+- **Cadastrar:** aba **Clientes → + Novo cliente** (só o nome é obrigatório; endereço com Localizar, telefone e ponto de referência são opcionais). Ou, mais fácil: ao salvar um pedido de alguém novo, deixe marcada a opção **"Salvar este cliente na agenda"**, e ele ganha o próximo código. Se o nome e o endereço forem iguais aos de alguém já cadastrado, o app usa o código existente em vez de duplicar.
 - **Fazer pedido pelo código:** no topo do pedido, digite o código (ex.: **304**) ou parte do nome e toque no cliente. Nome, endereço e pino do mapa são preenchidos sozinhos.
 - **Descobrir o código de alguém:** na aba **Clientes**, digite o nome (aparece o código) ou o código (aparece a ficha). O botão **Lista de clientes em PDF** gera a lista completa com todos os códigos, para imprimir ou guardar.
 - O código aparece no pedido, na rota e no relatório em PDF (ex.: "002 - Maria Souza"). Cada cliente mostra também o **último pedido** e tem botões **Novo pedido**, **Maps** e **Waze**.

@@ -206,6 +206,8 @@ const PAGAMENTOS = {
   dinheiro: 'Dinheiro'
 };
 const SEM_PAGAMENTO = 'Não informado';
+// O endereço é opcional: pedidos e clientes podem ficar sem ele.
+const textoEndereco = (x) => x.endereco || (x.lat != null ? 'Local marcado no mapa' : 'Não informado');
 const nomePagamento = (p) => PAGAMENTOS[p.pagamento] || SEM_PAGAMENTO;
 
 function normalizarPedido(p) {
@@ -752,7 +754,9 @@ function validarFormulario() {
   form.querySelectorAll('[aria-invalid]').forEach((c) => c.removeAttribute('aria-invalid'));
   const marcar = (el) => el.setAttribute('aria-invalid', 'true');
   if (!campos.cliente.value.trim()) { erros.push('o nome do cliente'); marcar(campos.cliente); }
-  if (campos.endereco.value.trim().length < 5) { erros.push('o endereço'); marcar(campos.endereco); }
+  // Endereço é opcional; se for preenchido, precisa dar para localizar.
+  const textoEnd = campos.endereco.value.trim();
+  if (textoEnd && textoEnd.length < 5) { erros.push('o endereço completo (ou deixe em branco)'); marcar(campos.endereco); }
   if (!$('#f-data').value) { erros.push('a data da entrega'); marcar($('#f-data')); }
 
   // Linhas totalmente vazias são ignoradas.
@@ -781,7 +785,7 @@ form.addEventListener('submit', async (e) => {
   $('#erro-form').textContent = '';
 
   // Sem local definido? Tenta localizar automaticamente pelo texto do endereço.
-  if (!estado.enderecoEscolhido) {
+  if (!estado.enderecoEscolhido && campos.endereco.value.trim()) {
     const botao = $('#btn-salvar');
     const textoBotao = botao.textContent;
     botao.disabled = true;
@@ -791,14 +795,14 @@ form.addEventListener('submit', async (e) => {
     botao.disabled = false;
     botao.textContent = textoBotao;
     if (!achou) {
-      $('#erro-form').textContent = 'Não encontrei esse endereço no mapa. Toque em "Marcar o local no mapa" e indique o ponto da entrega.';
+      $('#erro-form').textContent = 'Não encontrei esse endereço no mapa. Toque em "Marcar o local no mapa" e indique o ponto da entrega, ou deixe o endereço em branco.';
       campos.endereco.setAttribute('aria-invalid', 'true');
       return;
     }
     $('#erro-form').textContent = '';
   }
 
-  const local = estado.enderecoEscolhido;
+  const local = estado.enderecoEscolhido; // null = pedido sem endereço
   const nome = campos.cliente.value.trim();
   const endereco = campos.endereco.value.trim();
   const vinculo = codigoParaPedido(nome, endereco, local);
@@ -811,9 +815,9 @@ form.addEventListener('submit', async (e) => {
     itens,
     obs: campos.obs.value.trim(),
     pagamento: campos.pagamento.value,
-    lat: local.lat,
-    lng: local.lng,
-    precisao: local.precisao || null
+    lat: local ? local.lat : null,
+    lng: local ? local.lng : null,
+    precisao: local ? local.precisao || null : null
   });
   const sobreCliente = vinculo.novo ? ` Cliente salvo na agenda com o código ${codigoTexto(vinculo.codigo)}.` : '';
 
@@ -831,7 +835,7 @@ form.addEventListener('submit', async (e) => {
     avisar(`Pedido atualizado (${rotuloDia(dataEntrega)}).` + sobreCliente, 'ok');
   } else {
     const rotaDoDia = estado.rotas[dataEntrega];
-    if (rotaDoDia) { rotaDoDia.alterada = true; salvarRota(); }
+    if (rotaDoDia && local) { rotaDoDia.alterada = true; salvarRota(); } // sem endereço não entra na rota
     estado.pedidos.push(Object.assign({
       id: novoId(),
       status: 'pendente',
@@ -953,7 +957,7 @@ function mostrarSugestoes() {
   }
   sugestoes.innerHTML = sugestoesAtuais.map((c, i) => `
     <li><button type="button" data-i="${i}"><span class="codigo">${codigoTexto(c.codigo)}</span>${esc(c.nome)}
-      <small>${esc(c.endereco)}</small></button></li>`).join('');
+      <small>${esc(c.endereco || 'Sem endereço')}</small></button></li>`).join('');
 }
 buscaCliente.addEventListener('input', mostrarSugestoes);
 buscaCliente.addEventListener('keydown', (e) => {
@@ -1007,6 +1011,7 @@ function codigoParaPedido(nome, endereco, local) {
     const c = clientePorCodigo(estado.clienteVinculado);
     // Cliente sem local (ou com local só aproximado) ganha o local confirmado neste pedido.
     if (c && local && (c.lat == null || (c.precisao === 'aproximado' && local.precisao && local.precisao !== 'aproximado'))) {
+      if (!c.endereco) c.endereco = endereco;
       c.lat = local.lat; c.lng = local.lng; c.precisao = local.precisao || null; salvarClientes();
     }
     return { codigo: estado.clienteVinculado, novo: false };
@@ -1061,10 +1066,10 @@ formCliente.addEventListener('submit', async (e) => {
   const faltando = [];
   formCliente.querySelectorAll('[aria-invalid]').forEach((el) => el.removeAttribute('aria-invalid'));
   if (!nome) { faltando.push('o nome'); $('#k-nome').setAttribute('aria-invalid', 'true'); }
-  if (endereco.length < 5) { faltando.push('o endereço'); $('#k-endereco').setAttribute('aria-invalid', 'true'); }
+  if (endereco && endereco.length < 5) { faltando.push('o endereço completo (ou deixe em branco)'); $('#k-endereco').setAttribute('aria-invalid', 'true'); }
   if (faltando.length) { $('#k-erro').textContent = 'Preencha ' + faltando.join(' e ') + '.'; return; }
 
-  if (!localCliente) {
+  if (!localCliente && endereco) {
     const botao = $('#k-salvar');
     botao.disabled = true;
     botao.textContent = 'Localizando endereço…';
@@ -1072,14 +1077,16 @@ formCliente.addEventListener('submit', async (e) => {
     botao.disabled = false;
     botao.textContent = 'Salvar cliente';
     if (!localCliente) {
-      $('#k-erro').textContent = 'Não encontrei esse endereço no mapa. Toque em "Marcar o local no mapa" e indique o ponto.';
+      $('#k-erro').textContent = 'Não encontrei esse endereço no mapa. Toque em "Marcar o local no mapa" e indique o ponto, ou deixe o endereço em branco.';
       return;
     }
   }
   $('#k-erro').textContent = '';
   const dados = {
     nome, endereco,
-    lat: localCliente.lat, lng: localCliente.lng, precisao: localCliente.precisao || null,
+    lat: localCliente ? localCliente.lat : null,
+    lng: localCliente ? localCliente.lng : null,
+    precisao: localCliente ? localCliente.precisao || null : null,
     telefone: $('#k-telefone').value.trim(),
     referencia: $('#k-referencia').value.trim()
   };
@@ -1142,7 +1149,7 @@ function renderizarClientes() {
     <li class="item item-cliente">
       <div class="item-topo"><span class="codigo">${codigoTexto(c.codigo)}</span><span class="item-nome">${esc(c.nome)}</span></div>
       <dl class="ficha">
-        <dt>Endereço:</dt><dd>${esc(c.endereco)}</dd>
+        <dt>Endereço:</dt><dd>${esc(textoEndereco(c))}</dd>
         ${c.referencia ? `<dt>Ref.:</dt><dd>${esc(c.referencia)}</dd>` : ''}
         ${c.telefone ? `<dt>Telefone:</dt><dd><a href="tel:${esc(c.telefone.replace(/[^\d+]/g, ''))}">${esc(c.telefone)}</a></dd>` : ''}
       </dl>
@@ -1268,7 +1275,7 @@ function htmlPedido(p, extras = '') {
     </div>
     <dl class="ficha">
       <dt>Cliente:</dt><dd class="item-nome">${p.codigoCliente != null ? `<span class="codigo">${codigoTexto(p.codigoCliente)}</span> ` : ''}${esc(p.cliente)}</dd>
-      <dt>Endereço:</dt><dd>${esc(p.endereco)}</dd>
+      <dt>Endereço:</dt><dd>${esc(textoEndereco(p))}</dd>
       ${telefoneDoPedido(p)}
     </dl>
     <table class="tabela-produtos">
@@ -1298,7 +1305,7 @@ function htmlPedidoCompacto(p) {
         <span class="item-nome">${p.codigoCliente != null ? `<span class="codigo">${codigoTexto(p.codigoCliente)}</span> ` : ''}${esc(p.cliente)}</span>
         <span class="item-valor">${dinheiro(p.valor)}</span>
       </div>
-      <p class="item-end">${esc(p.endereco)}</p>
+      <p class="item-end">${esc(p.lat == null && !p.endereco ? 'Sem endereço' : textoEndereco(p))}</p>
       <p class="resumo-itens">${esc(p.itens.map((i) => `${i.quantidade}× ${i.produto}`).join(', '))}</p>
       <div class="status-linha">${seletorStatus(p)}</div>
       ${seletorPagamento(p)}
@@ -1453,7 +1460,7 @@ function rotaDesatualizada() {
   if (!r) return false;
   if (r.alterada) return true;
   const naRota = new Set(r.ordem);
-  return pendentes().some((p) => !naRota.has(p.id)) ||
+  return pendentes().some((p) => p.lat != null && !naRota.has(p.id)) ||
     r.ordem.some((id) => { const p = pedidoPorId(id); return !p || p.dataEntrega !== estado.diaSel; });
 }
 
@@ -1745,9 +1752,12 @@ async function calcularRota(usarGps) {
   }
   const semLocal = paradas.filter((p) => p.lat == null);
   if (semLocal.length) {
-    avisar(`Sem local no mapa: ${semLocal.map((p) => p.cliente).join(', ')}. Edite o pedido e toque em Localizar.`, 'erro');
+    // Pedidos sem endereço ficam fora da rota (a aba Rota mostra quais são).
     paradas = paradas.filter((p) => p.lat != null);
-    if (!paradas.length) return;
+    if (!paradas.length) {
+      avisar(`Nenhum pedido com endereço para calcular. Sem endereço: ${semLocal.map((p) => p.cliente).join(', ')}.`, 'erro');
+      return;
+    }
   }
   if (paradas.length > LIMITE_PARADAS) {
     avisar(`Calculei as ${LIMITE_PARADAS} primeiras paradas. Depois de entregá-las, calcule de novo.`, 'erro');
@@ -1821,6 +1831,10 @@ async function aplicarOpcao(indice, avisarTroca = true) {
   const r = estado.rota;
   const op = r && r.opcoes && r.opcoes[indice];
   if (!op) return;
+  if (op.ordem.map(pedidoPorId).some((p) => p && p.lat == null)) {
+    avisar('Um pedido desta rota ficou sem endereço. Calcule a rota de novo.', 'erro');
+    return;
+  }
   r.opcao = indice;
   r.ordem = op.ordem.slice();
   const paradas = op.ordem.map(pedidoPorId).filter(Boolean);
@@ -1871,7 +1885,7 @@ const linkWaze = (p) => `https://waze.com/ul?ll=${p.lat},${p.lng}&navigate=yes`;
 
 function linkRotaCompleta(ids) {
   const cfg = estado.config;
-  const pontos = ids.map(pedidoPorId).filter(Boolean).map((p) => `${p.lat},${p.lng}`);
+  const pontos = ids.map(pedidoPorId).filter((p) => p && p.lat != null).map((p) => `${p.lat},${p.lng}`);
   return 'https://www.google.com/maps/dir/?api=1&travelmode=driving' +
     '&destination=' + encodeURIComponent(`${cfg.baseLat},${cfg.baseLng}`) +
     '&waypoints=' + encodeURIComponent(pontos.join('|'));
@@ -1889,12 +1903,15 @@ function renderizarRota() {
   const economia = $('#rota-economia');
   const link = $('#link-rota-completa');
   const nPend = pendentes().length;
+  const semEnd = pendentes().filter((p) => p.lat == null).map((p) => p.cliente);
+  const avisoSemEnd = semEnd.length ? `Fora da rota, sem endereço: ${semEnd.join(', ')}. Para incluir, edite o pedido e informe o endereço.` : '';
 
   if (!r) {
     numeros.innerHTML = `
       <div class="numero"><b>${nPend}</b><span>entregas a fazer</span></div>
       <div class="numero"><b>${dinheiro(pendentes().reduce((s, p) => s + p.valor, 0))}</b><span>a receber</span></div>`;
-    aviso.hidden = true;
+    aviso.innerHTML = avisoSemEnd ? `<p>${esc(avisoSemEnd)}</p>` : '';
+    aviso.hidden = !avisoSemEnd;
     link.hidden = true;
     opcoesEl.innerHTML = '';
     economia.textContent = '';
@@ -1948,6 +1965,7 @@ function renderizarRota() {
   }
 
   const avisos = [];
+  if (avisoSemEnd) avisos.push(avisoSemEnd);
   if (rotaDesatualizada()) avisos.push('Os pedidos mudaram depois do cálculo. Toque em "Calcular melhor rota" para atualizar.');
   if (r.aproximada) avisos.push('Estimativa em linha reta: o servidor de rotas não respondeu. Calcule de novo quando puder para ter os km reais.');
   else if (!r.tracado) avisos.push('Ordem e quilômetros calculados pelas ruas, mas o desenho do caminho não carregou; o mapa mostra linhas retas.');
@@ -2295,7 +2313,7 @@ async function gerarPdf(dia) {
     ], dia.clientes.map((c) => [
       codigoTexto(c.codigo),
       c.nome,
-      [c.endereco, ...(c.referencia ? ['Ref.: ' + c.referencia] : [])],
+      [textoEndereco(c), ...(c.referencia ? ['Ref.: ' + c.referencia] : [])],
       c.telefone || '-'
     ]));
   } else {
@@ -2357,7 +2375,7 @@ async function gerarPdf(dia) {
     titulo('Entregas realizadas (na ordem em que foram feitas)');
     if (feitos.length) {
       tabela(colunas,
-        feitos.map((p, i) => [String(i + 1), hora(p.entregueEm), nomeComCodigo(p), p.endereco, celulaProdutos(p), String(p.quantidade), dinheiro(p.valor)]),
+        feitos.map((p, i) => [String(i + 1), hora(p.entregueEm), nomeComCodigo(p), textoEndereco(p), celulaProdutos(p), String(p.quantidade), dinheiro(p.valor)]),
         ['', '', 'Total', '', '', String(s.itensEntregues), dinheiro(s.valorEntregue)]);
     } else {
       y -= 6; escrever('Nenhuma entrega registrada.', M, y, { cor: cinza }); y -= 10;
@@ -2391,7 +2409,7 @@ async function gerarPdf(dia) {
     if (naoFeitos.length) {
       titulo('Pedidos não entregues');
       tabela(colunas.map((c) => (c.titulo === 'Hora' ? { ...c, titulo: '' } : c)),
-        naoFeitos.map((p, i) => [String(i + 1), '', nomeComCodigo(p), p.endereco, celulaProdutos(p), String(p.quantidade), dinheiro(p.valor)]),
+        naoFeitos.map((p, i) => [String(i + 1), '', nomeComCodigo(p), textoEndereco(p), celulaProdutos(p), String(p.quantidade), dinheiro(p.valor)]),
         ['', '', 'Total', '', '', String(naoFeitos.reduce((t, p) => t + p.quantidade, 0)), dinheiro(naoFeitos.reduce((t, p) => t + p.valor, 0))]);
     }
 
@@ -2414,7 +2432,7 @@ async function gerarPdf(dia) {
       r.ordem.forEach((id, i) => {
         const p = porId[id];
         const t = (r.trechos || [])[i];
-        if (p) linhasRota.push([String(i + 1), nomeComCodigo(p), p.endereco, t ? `${km(t.distanciaM)} · ${duracao(t.duracaoMs)}` : '']);
+        if (p) linhasRota.push([String(i + 1), nomeComCodigo(p), textoEndereco(p), t ? `${km(t.distanciaM)} · ${duracao(t.duracaoMs)}` : '']);
       });
       const tv = (r.trechos || [])[r.ordem.length];
       linhasRota.push(['S', 'Volta', r.destinoTexto || '', tv ? `${km(tv.distanciaM)} · ${duracao(tv.duracaoMs)}` : '']);
