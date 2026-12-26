@@ -85,6 +85,7 @@ Toda vez que mudar um arquivo, envie de novo e **aumente a versão** no começo 
    - Se você salvar sem tocar em Localizar, o app tenta localizar sozinho e mostra o pino para conferir.
    - Em **Produtos**, informe cada produto com a **quantidade** e o **preço de cada unidade**. Para pedir mais de um produto, toque em **+ Adicionar produto**; o **×** remove a linha. O total do pedido é calculado sozinho.
    - Os produtos já vendidos aparecem como sugestão ao digitar, e o app preenche o último preço usado.
+   - Em **Forma de pagamento**, escolha **Pix**, **Cartão crédito**, **Cartão débito** ou **Dinheiro**. Se ainda não souber, deixe "Não informado" e escolha depois, direto no pedido (nas abas Pedidos e Rota).
    - Use **Observação** para recados como "entregar na portaria" ou "troco para R$ 100".
 **Agenda de clientes (códigos):**
 - Todo cliente cadastrado ganha um **código de 3 dígitos** (001, 002, 003...), na ordem de cadastro. Um código excluído **nunca é reaproveitado**, para os relatórios antigos não confundirem pessoas.
@@ -107,6 +108,8 @@ Toda vez que mudar um arquivo, envie de novo e **aumente a versão** no começo 
 3. **Relatório:** no fim do dia, toque em **Finalizar dia e salvar relatório**. O PDF é baixado e fica guardado em "Dias anteriores". Os pedidos não entregues continuam na lista para o dia seguinte.
 
 O PDF traz o resumo do dia; as entregas na ordem em que aconteceram (horário, cliente, endereço, cada produto com quantidade e preço, observação e total); a **soma por produto** (por exemplo, quantos botijões saíram no dia); os pedidos não entregues; e a rota planejada, com a distância de cada trecho. A aba Relatório também mostra a soma por produto.
+
+**Total por forma de pagamento:** a aba Relatório e o PDF somam as entregas feitas no dia em cada forma (Pix, crédito, débito e dinheiro). Entregas sem forma escolhida aparecem como "Não informado", e o app avisa antes de finalizar o dia.
 
 **Gasto com combustível (só no PDF):** o app calcula sozinho, sem mostrar em nenhuma tela, o gasto estimado do dia e coloca o valor em R$ no topo do relatório. A conta usa o trajeto feito de verdade (sai de casa, passa pelas entregas na ordem em que foram marcadas como feitas e volta para casa), o consumo do **Ford Ka 1.0 Flex** (média de 13,25 km/l, entre 13,0 e 13,5 na cidade) e a gasolina a **R$ 6,99**. Os dias finalizados guardam o valor calculado naquele dia.
 
@@ -150,4 +153,4 @@ No `app.js`, procure pelos títulos `=====`:
 7. **Ajustes e backup:** ponto de saída, exportar e importar.
 8. **Abas e inicialização.**
 
-Ideias para as próximas versões: tempo médio de parada em cada cliente, horário limite de entrega, forma de pagamento (dinheiro/Pix/cartão), cadastro fixo de clientes, botão para mandar WhatsApp ao cliente avisando que está a caminho.
+Ideias para as próximas versões: tempo médio de parada em cada cliente, horário limite de entrega, cadastro fixo de clientes, botão para mandar WhatsApp ao cliente avisando que está a caminho.

@@ -167,6 +167,7 @@ function gravar(chave, valor) {
   { id, cliente, endereco, lat, lng,
     itens: [{ produto, quantidade, preco }],   // preco = preço de uma unidade
     obs,                                        // observação livre (opcional)
+    pagamento: '' | 'pix' | 'credito' | 'debito' | 'dinheiro',  // '' = ainda não informado
     valor, quantidade,                          // totais, calculados a partir dos itens
     status: 'pendente' | 'entregue', criadoEm, entregueEm }
 
@@ -197,6 +198,16 @@ const STATUS = {
 };
 const ORDEM_STATUS = ['pendente', 'preparando', 'pronto', 'entregue'];
 
+// Formas de pagamento, na ordem em que aparecem nas listas e nos totais.
+const PAGAMENTOS = {
+  pix: 'Pix',
+  credito: 'Cartão crédito',
+  debito: 'Cartão débito',
+  dinheiro: 'Dinheiro'
+};
+const SEM_PAGAMENTO = 'Não informado';
+const nomePagamento = (p) => PAGAMENTOS[p.pagamento] || SEM_PAGAMENTO;
+
 function normalizarPedido(p) {
   if (!Array.isArray(p.itens) || !p.itens.length) {
     const qtd = Number(p.quantidade) || 1;
@@ -207,6 +218,7 @@ function normalizarPedido(p) {
       : [{ produto: `${p.descricao || 'Pedido'} (${qtd} un.)`, quantidade: 1, preco: valor }];
   }
   p.obs = p.obs || '';
+  if (!PAGAMENTOS[p.pagamento]) p.pagamento = ''; // pedidos antigos não tinham forma de pagamento
   // Data da entrega (pedidos antigos ficam para o dia em que foram entregues, ou para hoje).
   if (!p.dataEntrega) p.dataEntrega = p.entregueEm ? hojeISO(new Date(p.entregueEm)) : hojeISO();
   if (!STATUS[p.status]) p.status = 'pendente';
@@ -644,7 +656,8 @@ const form = $('#form-pedido');
 const campos = {
   cliente: $('#f-cliente'),
   endereco: $('#f-endereco'),
-  obs: $('#f-obs')
+  obs: $('#f-obs'),
+  pagamento: $('#f-pagamento')
 };
 
 // Quando o local do endereço é definido (Localizar, pino ou toque no mapa), guardamos aqui.
@@ -797,6 +810,7 @@ form.addEventListener('submit', async (e) => {
     codigoCliente: vinculo.codigo,
     itens,
     obs: campos.obs.value.trim(),
+    pagamento: campos.pagamento.value,
     lat: local.lat,
     lng: local.lng,
     precisao: local.precisao || null
@@ -867,6 +881,7 @@ function editarPedido(id) {
   campos.cliente.value = p.cliente;
   campos.endereco.value = p.endereco;
   campos.obs.value = p.obs || '';
+  campos.pagamento.value = p.pagamento || '';
   $('#f-data').value = p.dataEntrega;
   atualizarDicaData();
   caixaItens.innerHTML = '';
@@ -1200,6 +1215,30 @@ function seletorStatus(p) {
   </select>`;
 }
 
+// Muda a forma de pagamento direto no pedido (ex.: na hora da entrega).
+function definirPagamento(id, pagamento) {
+  const p = pedidoPorId(id);
+  if (!p) return;
+  p.pagamento = PAGAMENTOS[pagamento] ? pagamento : '';
+  if (estado.editandoId === id) campos.pagamento.value = p.pagamento;
+  salvarPedidos();
+  renderizarTudo();
+  avisar(`Pagamento de ${p.cliente}: ${nomePagamento(p)}.`, 'ok');
+}
+
+document.addEventListener('change', (e) => {
+  const sel = e.target.closest('select[data-pagamento]');
+  if (sel) definirPagamento(sel.dataset.pagamento, sel.value);
+});
+
+function seletorPagamento(p) {
+  return `<label class="pagamento-linha"><span>Pagamento:</span>
+    <select class="status-sel" data-pagamento="${esc(p.id)}" aria-label="Forma de pagamento do pedido de ${esc(p.cliente)}">
+      <option value="">${SEM_PAGAMENTO}</option>
+      ${Object.entries(PAGAMENTOS).map(([id, nome]) => `<option value="${id}" ${id === p.pagamento ? 'selected' : ''}>${nome}</option>`).join('')}
+    </select></label>`;
+}
+
 // Telefone e referência vêm da agenda (se o pedido for de um cliente cadastrado).
 function telefoneDoPedido(p) {
   const c = p.codigoCliente != null ? clientePorCodigo(p.codigoCliente) : null;
@@ -1237,6 +1276,7 @@ function htmlPedido(p, extras = '') {
       <tbody>${linhas}</tbody>
       <tfoot><tr><td colspan="2">Total <span>· ${textoItens(p.quantidade)}</span></td><td class="sub">${dinheiro(p.valor)}</td></tr></tfoot>
     </table>
+    ${seletorPagamento(p)}
     ${p.obs ? `<p class="obs"><b>Obs.:</b> ${esc(p.obs)}</p>` : ''}
     ${extras}`;
 }
@@ -1261,6 +1301,7 @@ function htmlPedidoCompacto(p) {
       <p class="item-end">${esc(p.endereco)}</p>
       <p class="resumo-itens">${esc(p.itens.map((i) => `${i.quantidade}× ${i.produto}`).join(', '))}</p>
       <div class="status-linha">${seletorStatus(p)}</div>
+      ${seletorPagamento(p)}
       ${htmlAcoesPedido(p)}
     </li>`;
 }
@@ -1995,6 +2036,21 @@ function produtosEntregues(pedidos) {
   return [...mapa.values()].sort((a, b) => b.quantidade - a.quantidade || a.produto.localeCompare(b.produto, 'pt-BR'));
 }
 
+// Soma, por forma de pagamento, o que foi entregue. As quatro formas aparecem sempre;
+// "Não informado" só aparece se houver alguma entrega sem forma de pagamento.
+function totaisPorPagamento(pedidos) {
+  const feitos = pedidos.filter((p) => p.status === 'entregue');
+  return [...Object.keys(PAGAMENTOS), ''].map((id) => {
+    const lista = feitos.filter((p) => (p.pagamento || '') === id);
+    return {
+      id,
+      nome: PAGAMENTOS[id] || SEM_PAGAMENTO,
+      pedidos: lista.length,
+      valor: centavos(lista.reduce((s, p) => s + p.valor, 0))
+    };
+  }).filter((x) => x.id || x.pedidos);
+}
+
 // ---- Combustível ----
 /*
   O gasto com combustível é calculado só na hora de gerar o PDF e aparece
@@ -2080,6 +2136,9 @@ function renderizarRelatorio() {
   $('#rel-produtos').innerHTML = prods.length
     ? prods.map((x) => `<li><span>${x.quantidade}× ${esc(x.produto)}</span><b>${dinheiro(x.valor)}</b></li>`).join('')
     : '<li class="sub">Nenhuma entrega marcada ainda.</li>';
+
+  $('#rel-pagamentos').innerHTML = totaisPorPagamento(pedidosDoDia())
+    .map((x) => `<li><span>${x.nome} <small class="sub">(${x.pedidos} ${x.pedidos === 1 ? 'pedido' : 'pedidos'})</small></span><b>${dinheiro(x.valor)}</b></li>`).join('');
 
   const lista = $('#lista-historico');
   if (!estado.historico.length) {
@@ -2288,6 +2347,7 @@ async function gerarPdf(dia) {
     // Cada produto numa linha: "2x Botijão 13 kg (R$ 110,00 cada)" e a observação no fim.
     const celulaProdutos = (p) => [
       ...p.itens.map((i) => `${i.quantidade}x ${i.produto} (${dinheiro(i.preco)} cada)`),
+      'Pagamento: ' + nomePagamento(p),
       ...(p.obs ? ['Obs.: ' + p.obs] : [])
     ];
 
@@ -2301,6 +2361,17 @@ async function gerarPdf(dia) {
         ['', '', 'Total', '', '', String(s.itensEntregues), dinheiro(s.valorEntregue)]);
     } else {
       y -= 6; escrever('Nenhuma entrega registrada.', M, y, { cor: cinza }); y -= 10;
+    }
+
+    // ---- Total de cada forma de pagamento ----
+    if (feitos.length) {
+      titulo('Total por forma de pagamento');
+      tabela([
+        { titulo: 'Forma de pagamento', largura: 355 },
+        { titulo: 'Pedidos', largura: 70, alinhar: 'dir' },
+        { titulo: 'Valor', largura: 90, alinhar: 'dir' }
+      ], totaisPorPagamento(dia.pedidos).map((x) => [x.nome, String(x.pedidos), dinheiro(x.valor)]),
+      ['Total', String(s.entregues), dinheiro(s.valorEntregue)]);
     }
 
     // ---- Produtos entregues (somados) ----
@@ -2391,8 +2462,10 @@ $('#btn-finalizar').addEventListener('click', async () => {
   if (!s.entregues) { avisar('Nenhuma entrega marcada como feita neste dia ainda.', 'erro'); return; }
   const diaFinal = estado.diaSel;
   const seguinte = somarDias(diaFinal, 1);
+  const semPagamento = entregues().filter((p) => !p.pagamento).length;
   const msg = `Finalizar ${rotuloDia(diaFinal)} com ${s.entregues} ${s.entregues === 1 ? 'entrega' : 'entregas'} (${dinheiro(s.valorEntregue)})?` +
-    (s.pendentes ? `\n\n${s.pendentes} pedido(s) não entregue(s) passam para ${rotuloDia(seguinte)}.` : '');
+    (s.pendentes ? `\n\n${s.pendentes} pedido(s) não entregue(s) passam para ${rotuloDia(seguinte)}.` : '') +
+    (semPagamento ? `\n\nAtenção: ${semPagamento} entrega(s) sem forma de pagamento informada.` : '');
   if (!confirm(msg)) return;
 
   const dia = diaAtual();

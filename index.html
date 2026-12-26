@@ -95,6 +95,17 @@
         <datalist id="catalogo-produtos"></datalist>
 
         <label class="campo">
+          <span>Forma de pagamento</span>
+          <select id="f-pagamento">
+            <option value="">Não informado (escolher na entrega)</option>
+            <option value="pix">Pix</option>
+            <option value="credito">Cartão crédito</option>
+            <option value="debito">Cartão débito</option>
+            <option value="dinheiro">Dinheiro</option>
+          </select>
+        </label>
+
+        <label class="campo">
           <span>Observação (opcional)</span>
           <textarea id="f-obs" rows="2" placeholder="Ex.: entregar na portaria, troco para R$ 100"></textarea>
         </label>
@@ -209,6 +220,8 @@
         <div id="rel-resumo" class="numeros"></div>
         <h3 class="sub">Produtos entregues hoje</h3>
         <ul id="rel-produtos" class="resumo-produtos"></ul>
+        <h3 class="sub">Total por forma de pagamento (entregues)</h3>
+        <ul id="rel-pagamentos" class="resumo-produtos"></ul>
         <div class="acoes">
           <button type="button" id="btn-pdf" class="btn">Gerar PDF agora</button>
           <button type="button" id="btn-finalizar" class="btn primario">Finalizar dia e salvar relatório</button>

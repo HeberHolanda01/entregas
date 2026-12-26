@@ -385,3 +385,11 @@ input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--
 .compacto { padding: 10px 12px; gap: 6px; }
 .compacto .resumo-itens { margin: 0; font-size: 14px; color: var(--suave); }
 .compacto .linha-topo { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
+
+/* Forma de pagamento no pedido */
+.pagamento-linha { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; font-size: 14px; }
+.campo > select {
+  width: 100%; min-height: 46px; padding: 11px 12px; font: inherit; font-size: 16px;
+  color: var(--tinta); background: var(--fundo); border: 1.5px solid var(--linha); border-radius: 10px;
+}
+.campo > select:focus { outline: none; border-color: var(--acento); }
