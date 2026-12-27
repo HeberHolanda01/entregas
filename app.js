@@ -167,7 +167,7 @@ function gravar(chave, valor) {
   { id, cliente, endereco, lat, lng,
     itens: [{ produto, quantidade, preco }],   // preco = preço de uma unidade
     obs,                                        // observação livre (opcional)
-    pagamento: '' | 'pix' | 'credito' | 'debito' | 'dinheiro',  // '' = ainda não informado
+    pagamento: '' | 'pix' | 'credito' | 'debito' | 'dinheiro' | 'fiado',  // '' = ainda não informado
     valor, quantidade,                          // totais, calculados a partir dos itens
     status: 'pendente' | 'entregue', criadoEm, entregueEm }
 
@@ -203,7 +203,8 @@ const PAGAMENTOS = {
   pix: 'Pix',
   credito: 'Cartão crédito',
   debito: 'Cartão débito',
-  dinheiro: 'Dinheiro'
+  dinheiro: 'Dinheiro',
+  fiado: 'Fiado'
 };
 const SEM_PAGAMENTO = 'Não informado';
 // O endereço é opcional: pedidos e clientes podem ficar sem ele.
@@ -2054,7 +2055,7 @@ function produtosEntregues(pedidos) {
   return [...mapa.values()].sort((a, b) => b.quantidade - a.quantidade || a.produto.localeCompare(b.produto, 'pt-BR'));
 }
 
-// Soma, por forma de pagamento, o que foi entregue. As quatro formas aparecem sempre;
+// Soma, por forma de pagamento, o que foi entregue. Todas as formas aparecem sempre;
 // "Não informado" só aparece se houver alguma entrega sem forma de pagamento.
 function totaisPorPagamento(pedidos) {
   const feitos = pedidos.filter((p) => p.status === 'entregue');
