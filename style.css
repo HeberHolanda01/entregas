@@ -393,3 +393,12 @@ input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--
   color: var(--tinta); background: var(--fundo); border: 1.5px solid var(--linha); border-radius: 10px;
 }
 .campo > select:focus { outline: none; border-color: var(--acento); }
+
+/* Dias anteriores: tocar na data mostra os pedidos */
+.dia-botao { display: grid; gap: 4px; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.dia-ver { color: var(--acento-escuro); font-size: 14px; font-weight: 600; }
+.dia-aberto { margin-top: 8px; border-top: 1px solid var(--linha); }
+.dia-pedidos { list-style: none; margin: 0; padding: 0; }
+.dia-pedidos li { display: grid; gap: 3px; padding: 12px 0; border-bottom: 1px solid var(--linha); }
+.dia-aberto .resumo-produtos { margin-top: 10px; }
+.dia-total { font-size: 17px; font-weight: 700; }

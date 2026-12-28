@@ -142,6 +142,7 @@ const CHAVES = {
   rotas: 'entregas.rotas',    // uma rota por dia: { "2026-12-09": {...} }
   config: 'entregas.config',
   historico: 'entregas.historico',
+  cidades: 'entregas.cidades',
   clientes: 'entregas.clientes',
   proximoCodigo: 'entregas.proximoCodigo'
 };
@@ -425,15 +426,20 @@ function iconePino(texto, classe) {
 const cacheBuscas = new Map();
 let ultimaBusca = 0;
 
+// Respeita o limite de 1 consulta por segundo do Nominatim (cada chamada reserva a sua vez).
+async function esperarVez() {
+  const agora = Date.now();
+  const vez = Math.max(agora, ultimaBusca + 1100);
+  ultimaBusca = vez;
+  if (vez > agora) await new Promise((r) => setTimeout(r, vez - agora));
+}
+
 async function buscarEndereco(texto) {
   const q = texto.trim();
   if (cacheBuscas.has(q)) return cacheBuscas.get(q);
-  // Respeita o limite de 1 busca por segundo.
-  const espera = 1100 - (Date.now() - ultimaBusca);
-  if (espera > 0) await new Promise((r) => setTimeout(r, espera));
-  ultimaBusca = Date.now();
+  await esperarVez();
 
-  const params = new URLSearchParams({ format: 'jsonv2', q, countrycodes: 'br', limit: '5', 'accept-language': 'pt-BR' });
+  const params = new URLSearchParams({ format: 'jsonv2', q, countrycodes: 'br', limit: '5', addressdetails: '1', 'accept-language': 'pt-BR' });
   const { baseLat, baseLng } = estado.config;
   if (baseLat != null) {
     // Dá preferência a resultados perto do ponto de saída (sem excluir os outros).
@@ -447,7 +453,7 @@ async function buscarEndereco(texto) {
   }
   if (!resp.ok) throw new Error('A busca de endereços não respondeu agora. Tente de novo em instantes.');
   const dados = await resp.json();
-  const lista = dados.map((d) => ({ texto: d.display_name, lat: Number(d.lat), lng: Number(d.lon), precisao: precisaoDoResultado(d) }));
+  const lista = dados.map((d) => ({ texto: d.display_name, lat: Number(d.lat), lng: Number(d.lon), precisao: precisaoDoResultado(d, q) }));
   cacheBuscas.set(q, lista);
   return lista;
 }
@@ -459,9 +465,14 @@ async function buscarEndereco(texto) {
   - 'aproximado': achou só o bairro ou a cidade (o pino NÃO está na casa).
   Um pino arrastado ou marcado à mão vira 'manual' (confirmado pela pessoa).
 */
-function precisaoDoResultado(d) {
+function precisaoDoResultado(d, texto) {
   const rank = Number(d.place_rank) || 0;
-  if (rank >= 30 || ['house', 'building'].includes(d.addresstype)) return 'exato';
+  if (rank >= 30 || ['house', 'building'].includes(d.addresstype)) {
+    // Uma loja ou prédio da mesma rua não serve: o número precisa ser o que foi digitado.
+    const numero = String((d.address && d.address.house_number) || '').toLowerCase();
+    const digitados = texto.toLowerCase().match(/\d+[a-z]?/g) || [];
+    return !temNumero(texto) || digitados.includes(numero) ? 'exato' : 'rua';
+  }
   if (rank >= 26) return 'rua';
   return 'aproximado';
 }
@@ -1410,6 +1421,7 @@ document.addEventListener('click', (e) => {
     editar: () => editarPedido(id),
     excluir: () => excluirPedido(id),
     'pdf-historico': () => pdfDoHistorico(id),
+    'ver-historico': () => { diaAberto = diaAberto === id ? null : id; renderizarRelatorio(); },
     'abrir-dia': () => { estado.vista = 'dia'; mudarDia(id); window.scrollTo(0, 0); },
     'trazer-atrasados': () => trazerAtrasados(),
     'ver-proximos': () => { estado.vista = 'proximos'; renderizarPedidos(); },
@@ -1881,12 +1893,77 @@ $('#rota-opcoes').addEventListener('click', (e) => {
 });
 
 // Links para navegar com os apps que já estão no celular (gratuitos, sem chave).
-const linkGoogleMaps = (p) => `https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=${p.lat},${p.lng}`;
-const linkWaze = (p) => `https://waze.com/ul?ll=${p.lat},${p.lng}&navigate=yes`;
+/*
+  O mapa gratuito quase nunca conhece o número da casa, então o pino pode ficar em outro
+  ponto da rua. Por isso, quando o endereço escrito tem número, o Maps e o Waze recebem o
+  ENDEREÇO ESCRITO (com a cidade); sem número, recebem o ponto do pino.
+*/
+function temNumero(endereco) {
+  const t = String(endereco || '').replace(/cidade 2000/gi, ''); // bairro de Fortaleza, não é número de casa
+  return /[a-zà-ú]/i.test(t) && /(,|\bn[ºo°.]*|\s)\s*\d+\s?[a-z]?\s*($|[,;\-–(])/i.test(t);
+}
+
+// Cidade de cada região do mapa (quadrados de cerca de 1 km), guardada no aparelho.
+const cidades = ler(CHAVES.cidades, {});
+const cidadesTentadas = new Set();
+const regiaoDe = (p) => `${Number(p.lat).toFixed(2)},${Number(p.lng).toFixed(2)}`;
+
+// Onde procurar a cidade: no pino; se ele estiver absurdamente longe (busca errada), no ponto de saída.
+function pontoDaCidade(p) {
+  const { baseLat, baseLng } = estado.config;
+  if (baseLat == null) return p;
+  const base = { lat: baseLat, lng: baseLng };
+  return distanciaReta(base, p) > 100000 ? base : p;
+}
+
+// Descobre em segundo plano as cidades que faltam e atualiza os links da rota.
+async function completarCidades(pedidos) {
+  let achou = false;
+  for (const p of pedidos) {
+    if (p.lat == null || !temNumero(p.endereco)) continue;
+    const ponto = pontoDaCidade(p);
+    const regiao = regiaoDe(ponto);
+    if (cidades[regiao] || cidadesTentadas.has(regiao)) continue;
+    cidadesTentadas.add(regiao);
+    try {
+      await esperarVez();
+      const resp = await fetch('https://nominatim.openstreetmap.org/reverse?' + new URLSearchParams({
+        format: 'jsonv2', lat: ponto.lat, lon: ponto.lng, zoom: '10', 'accept-language': 'pt-BR'
+      }));
+      const a = resp.ok ? (await resp.json()).address || {} : {};
+      const cidade = a.city || a.town || a.village || a.municipality;
+      if (!cidade) continue;
+      const uf = String(a['ISO3166-2-lvl4'] || '').replace('BR-', '');
+      cidades[regiao] = uf ? `${cidade} - ${uf}` : cidade;
+      achou = true;
+    } catch (e) {
+      cidadesTentadas.delete(regiao); // sem internet: tenta de novo depois
+      break;
+    }
+  }
+  if (achou) { gravar(CHAVES.cidades, cidades); renderizarRota(); }
+}
+
+// Endereço escrito, pronto para o Maps; '' quando é melhor usar o pino.
+function enderecoParaMaps(p) {
+  if (!temNumero(p.endereco)) return '';
+  // Apartamento e bloco atrapalham a busca; "|" separa paradas no link.
+  const texto = p.endereco.replace(/[,\s-]*\b(apto?|apartamento|bloco|bl)\b\.?\s*\w+/gi, '').replace(/\|/g, ' ').trim();
+  const cidade = p.lat != null ? cidades[regiaoDe(pontoDaCidade(p))] || '' : '';
+  const nome = semAcento(cidade.split(' - ')[0]);
+  const jaTem = nome && semAcento(texto).split(/[,;\-–/]/).some((parte) => parte.trim() === nome);
+  return cidade && !jaTem ? `${texto}, ${cidade}` : texto;
+}
+const destinoMaps = (p) => enderecoParaMaps(p) || `${p.lat},${p.lng}`;
+const linkGoogleMaps = (p) => 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=' + encodeURIComponent(destinoMaps(p));
+const linkWaze = (p) => {
+  const texto = enderecoParaMaps(p);
+  return 'https://waze.com/ul?' + (texto ? 'q=' + encodeURIComponent(texto) : `ll=${p.lat},${p.lng}`) + '&navigate=yes';
+};
 
 function linkRotaCompleta(ids) {
   const cfg = estado.config;
-  const pontos = ids.map(pedidoPorId).filter((p) => p && p.lat != null).map((p) => `${p.lat},${p.lng}`);
+  const pontos = ids.map(pedidoPorId).filter((p) => p && p.lat != null).map(destinoMaps);
   return 'https://www.google.com/maps/dir/?api=1&travelmode=driving' +
     '&destination=' + encodeURIComponent(`${cfg.baseLat},${cfg.baseLng}`) +
     '&waypoints=' + encodeURIComponent(pontos.join('|'));
@@ -1922,6 +1999,7 @@ function renderizarRota() {
     return;
   }
 
+  completarCidades(r.ordem.map(pedidoPorId).filter(Boolean));
   const t = r.trechos || [];
   const idsRota = r.ordem.filter((id) => pedidoPorId(id));
   const faltam = idsRota.filter((id) => pedidoPorId(id).status !== 'entregue');
@@ -2142,6 +2220,35 @@ function diaAtual() {
   };
 }
 
+let diaAberto = null; // dia anterior com os pedidos à mostra
+
+// Pedidos entregues de um dia finalizado, com o total de cada forma de pagamento e o do dia.
+function htmlDiaAnterior(h) {
+  const feitos = h.pedidos.filter((p) => p.status === 'entregue')
+    .sort((a, b) => String(a.entregueEm).localeCompare(String(b.entregueEm)));
+  const naoFeitos = h.pedidos.length - feitos.length;
+  return `
+    <div class="dia-aberto">
+      <ul class="dia-pedidos">${feitos.map((p) => `
+        <li>
+          <div class="item-topo">
+            <span class="item-nome">${p.codigoCliente != null ? `<span class="codigo">${codigoTexto(p.codigoCliente)}</span> ` : ''}${esc(p.cliente)}</span>
+            <span class="item-valor">${dinheiro(p.valor)}</span>
+          </div>
+          <p class="item-end">${esc(textoEndereco(p))}</p>
+          <p class="item-desc">${esc(p.itens.map((i) => `${i.quantidade}× ${i.produto}`).join(', '))}</p>
+          <p class="item-desc">Pagamento: <b>${nomePagamento(p)}</b>${p.entregueEm ? ` · entregue às ${hora(p.entregueEm)}` : ''}</p>
+          ${p.obs ? `<p class="obs"><b>Obs.:</b> ${esc(p.obs)}</p>` : ''}
+        </li>`).join('')}
+      </ul>
+      ${naoFeitos ? `<p class="item-desc">${naoFeitos} ${naoFeitos === 1 ? 'pedido não entregue passou' : 'pedidos não entregues passaram'} para o dia seguinte.</p>` : ''}
+      <ul class="resumo-produtos">
+        ${totaisPorPagamento(h.pedidos).filter((x) => x.pedidos).map((x) => `<li><span>${x.nome}</span><b>${dinheiro(x.valor)}</b></li>`).join('')}
+        <li class="dia-total"><span>Total do dia</span><b>${dinheiro(resumoDe(h.pedidos).valorEntregue)}</b></li>
+      </ul>
+    </div>`;
+}
+
 function renderizarRelatorio() {
   $('#rel-titulo').textContent = 'Resumo de ' + rotuloDia(estado.diaSel).replace(' · ', ', ');
   const s = resumoDe(pedidosDoDia());
@@ -2166,13 +2273,18 @@ function renderizarRelatorio() {
   }
   lista.innerHTML = estado.historico.map((h) => {
     const r = resumoDe(h.pedidos);
+    const aberto = diaAberto === String(h.id);
     return `
       <li class="item">
-        <div class="item-topo">
-          <span class="item-nome">${esc(dataCurta(h.data))}</span>
-          <span class="item-valor">${dinheiro(r.valorEntregue)}</span>
-        </div>
-        <p class="item-desc">${r.entregues} ${r.entregues === 1 ? 'entrega' : 'entregas'} · ${r.itensEntregues} itens${h.rota ? ' · ' + km(h.rota.distanciaM) : ''}</p>
+        <button type="button" class="dia-botao" data-acao="ver-historico" data-id="${esc(h.id)}" aria-expanded="${aberto}">
+          <span class="item-topo">
+            <span class="item-nome">${esc(dataCurta(h.data))}</span>
+            <span class="item-valor">${dinheiro(r.valorEntregue)}</span>
+          </span>
+          <span class="item-desc">${r.entregues} ${r.entregues === 1 ? 'entrega' : 'entregas'} · ${textoItens(r.itensEntregues)}${h.rota ? ' · ' + km(h.rota.distanciaM) : ''}</span>
+          <span class="dia-ver">${aberto ? 'Esconder pedidos ▴' : 'Ver pedidos ▾'}</span>
+        </button>
+        ${aberto ? htmlDiaAnterior(h) : ''}
         <div class="item-acoes">
           <button type="button" class="btn-texto" data-acao="pdf-historico" data-id="${esc(h.id)}">Baixar PDF</button>
           <button type="button" class="btn-texto" data-acao="excluir-historico" data-id="${esc(h.id)}">Excluir</button>

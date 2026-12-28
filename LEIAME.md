@@ -103,10 +103,10 @@ Toda vez que mudar um arquivo, envie de novo e **aumente a versão** no começo 
    - **Economia:** compara com a ordem em que os pedidos foram cadastrados.
    - **Conferência dos pontos:** o app avisa quando algo pode distorcer os km: ponto de saída longe das entregas ou marcado com localização imprecisa (o GPS de computador costuma errar quilômetros), endereços achados só pelo bairro, pedidos diferentes no mesmo ponto do mapa, ou um trecho que dá uma volta enorme (pino do lado errado da avenida).
    - **Trânsito:** o OSRM gratuito calcula o tempo pela velocidade típica de cada rua, **sem trânsito em tempo real**. Para considerar trânsito ao vivo, é preciso um serviço com chave (a TomTom tem plano gratuito sem cartão). As paradas aparecem numeradas na melhor ordem.
-   - **Maps** e **Waze** abrem a navegação até a parada.
+   - **Maps** e **Waze** abrem a navegação até a parada. Se o endereço escrito tem número, eles recebem o próprio endereço (com a cidade); sem número, recebem o ponto do pino.
    - **Entregue** registra a entrega com o horário.
    - **Recalcular a partir de onde estou** usa o GPS para reorganizar o que falta, terminando no ponto de saída.
-3. **Relatório:** no fim do dia, toque em **Finalizar dia e salvar relatório**. O PDF é baixado e fica guardado em "Dias anteriores". Os pedidos não entregues continuam na lista para o dia seguinte.
+3. **Relatório:** no fim do dia, toque em **Finalizar dia e salvar relatório**. O PDF é baixado e fica guardado em "Dias anteriores". Toque em uma data para ver os pedidos daquele dia, o total de cada forma de pagamento e o total do dia. Os pedidos não entregues continuam na lista para o dia seguinte.
 
 O PDF traz o resumo do dia; as entregas na ordem em que aconteceram (horário, cliente, endereço, cada produto com quantidade e preço, observação e total); a **soma por produto** (por exemplo, quantos botijões saíram no dia); os pedidos não entregues; e a rota planejada, com a distância de cada trecho. A aba Relatório também mostra a soma por produto.
 
